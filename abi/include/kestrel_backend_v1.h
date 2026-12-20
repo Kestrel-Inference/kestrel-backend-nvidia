@@ -567,7 +567,7 @@ typedef struct KestrelArgmaxArgs {
 
 /* logits: [num_rows, vocab]; out_tokens: device UINT32 [num_rows].
  * temperatures/top_p/top_k/seeds/min_p are host arrays of length num_rows valid
- * for the call (non-NULL required, no nullable/legacy fallback): temperatures
+ * for the call (non-NULL required, no nullable fallback): temperatures
  * >= 0 (0 = greedy argmax, ignores min_p); top_p in (0, 1] (1 disables); top_k
  * 0 disables; seeds are per-row deterministic hints; min_p finite in [0, 1]
  * (0 disables). For temperature T > 0 each non-NaN token has unnormalized
