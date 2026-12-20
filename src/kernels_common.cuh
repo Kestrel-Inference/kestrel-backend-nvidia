@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <type_traits>
 
@@ -27,31 +28,19 @@ __device__ __forceinline__ float to_float(__nv_bfloat16 value) {
 template <typename T, int VEC>
 __device__ __forceinline__ void load_vec_as_float(
     const T* __restrict__ ptr, float out[VEC]) {
+    static_assert(std::is_trivially_copyable_v<T>);
     alignas(16) T tmp[VEC];
-    if constexpr (VEC == 8) {
-        *reinterpret_cast<uint4*>(tmp) =
-            *reinterpret_cast<const uint4*>(ptr);
-    } else if constexpr (VEC == 4) {
-        if constexpr (sizeof(T) == 4) {
-            *reinterpret_cast<float4*>(tmp) =
-                *reinterpret_cast<const float4*>(ptr);
-        } else {
-            *reinterpret_cast<uint2*>(tmp) =
-                *reinterpret_cast<const uint2*>(ptr);
-        }
-    } else if constexpr (VEC == 2) {
-        if constexpr (sizeof(T) == 4) {
-            *reinterpret_cast<float2*>(tmp) =
-                *reinterpret_cast<const float2*>(ptr);
-        } else {
-            *reinterpret_cast<uint32_t*>(tmp) =
-                *reinterpret_cast<const uint32_t*>(ptr);
-        }
+    if constexpr (sizeof(tmp) == 16) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(ptr);
+        memcpy(tmp, &packed, sizeof(tmp));
+    } else if constexpr (sizeof(tmp) == 8) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(ptr);
+        memcpy(tmp, &packed, sizeof(tmp));
+    } else if constexpr (sizeof(tmp) == 4) {
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(ptr);
+        memcpy(tmp, &packed, sizeof(tmp));
     } else {
-#pragma unroll
-        for (int i = 0; i < VEC; ++i) {
-            tmp[i] = ptr[i];
-        }
+        memcpy(tmp, ptr, sizeof(tmp));
     }
 #pragma unroll
     for (int i = 0; i < VEC; ++i) {

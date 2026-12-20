@@ -325,7 +325,8 @@ __global__ void m5_latent_moe_cached_kernel(
     float clamp_scale,
     float eps) {
     const uint64_t local_token = blockIdx.x;
-    if (local_token >= chunk_tokens) {
+    // Cached experts have quantized storage only, with no dense values array.
+    if (local_token >= chunk_tokens || pool.quant_kind == KESTREL_QUANT_NONE) {
         return;
     }
     const uint64_t token = token_start + local_token;

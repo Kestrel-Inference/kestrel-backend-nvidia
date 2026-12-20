@@ -21,6 +21,12 @@ Output: `build/kestrel_backend_nvidia_v1.{dll,so,dylib}` plus generated
 ABI headers used for standalone builds are pinned under `abi/include/` (synced
 from `kestrel-core` v1.0.0 contracts).
 
+Run `KESTREL_NVIDIA_ARCH=sm_75 bash lint.sh` with one target architecture at
+a time. The script checks every C++ and CUDA translation unit and treats
+selected analyzer, correctness and performance diagnostics as errors.
+Set `CLANG_TIDY` if clang-tidy is outside PATH. The script uses the same
+`KESTREL_CUDA_ENV_SH` as the build. Verified with LLVM 23 and CUDA 13.5.
+
 Verify with a matching `kestrel-core` build:
 
 ```bash
