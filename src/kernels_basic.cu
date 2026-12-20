@@ -1,0 +1,1083 @@
+#include "kernels.h"
+
+#include "kernels_common.cuh"
+
+#include <cmath>
+#include <cstddef>
+
+namespace kestrel_nvidia {
+
+namespace {
+
+template <typename T>
+__global__ void convert_to_f32_kernel(const T* __restrict__ src,
+                                      float* __restrict__ dst,
+                                      size_t count) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        dst[i] = to_float(src[i]);
+    }
+}
+
+template <typename T>
+__global__ void convert_from_f32_kernel(const float* __restrict__ src,
+                                        T* __restrict__ dst,
+                                        size_t count) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        store_float(dst + i, src[i]);
+    }
+}
+
+template <typename T>
+__global__ void embedding_lookup_kernel(const uint32_t* __restrict__ token_ids,
+                                        const float* __restrict__ weight,
+                                        T* __restrict__ out,
+                                        size_t total,
+                                        uint64_t hidden) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += stride) {
+        const size_t row = index / static_cast<size_t>(hidden);
+        const size_t col = index % static_cast<size_t>(hidden);
+        const uint32_t token = token_ids[row];
+        store_float(out + index,
+                    weight[static_cast<size_t>(token) * hidden + col]);
+    }
+}
+
+template <typename T>
+__global__ void rms_norm_kernel(const T* __restrict__ input,
+                                const T* __restrict__ weight,
+                                T* __restrict__ out,
+                                uint64_t rows,
+                                uint64_t hidden,
+                                float eps) {
+    __shared__ double reduction[256];
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    const unsigned warps = (blockDim.x + 31u) >> 5;
+    const double hidden_f = static_cast<double>(hidden);
+    const double eps_f = static_cast<double>(eps);
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const size_t base = static_cast<size_t>(row * hidden);
+        double sum = 0.0;
+        for (uint64_t col = tid; col < hidden; col += blockDim.x) {
+            const double value = static_cast<double>(to_float(input[base + col]));
+            sum += value * value;
+        }
+        sum = warp_reduce_sum_f64(sum);
+        if (lane == 0) {
+            reduction[warp] = sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double total = 0.0;
+            for (unsigned w = 0; w < warps; ++w) {
+                total += reduction[w];
+            }
+            reduction[0] = 1.0 / sqrt(total / hidden_f + eps_f);
+        }
+        __syncthreads();
+        const double inv_scale = reduction[0];
+        for (uint64_t col = tid; col < hidden; col += blockDim.x) {
+            const double value = static_cast<double>(to_float(input[base + col]));
+            const double gamma =
+                static_cast<double>(to_float(weight[static_cast<size_t>(col)]));
+            store_float(out + base + col,
+                        static_cast<float>(value * inv_scale * gamma));
+        }
+        __syncthreads();
+    }
+}
+
+template <typename T>
+__global__ void add_kernel(const T* __restrict__ a,
+                           const T* __restrict__ b,
+                           T* __restrict__ out,
+                           size_t count) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        store_float(out + i, to_float(a[i]) + to_float(b[i]));
+    }
+}
+
+template <typename T>
+__global__ void silu_and_mul_kernel(const T* __restrict__ input,
+                                    T* __restrict__ out,
+                                    size_t total,
+                                    uint64_t width) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const size_t input_width = static_cast<size_t>(width) * 2;
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += stride) {
+        const size_t row = index / static_cast<size_t>(width);
+        const size_t col = index % static_cast<size_t>(width);
+        const size_t base = row * input_width;
+        const double gate =
+            static_cast<double>(to_float(input[base + col]));
+        const double up =
+            static_cast<double>(to_float(input[base + static_cast<size_t>(width) + col]));
+        const double silu = gate / (1.0 + exp(-gate));
+        store_float(out + index, static_cast<float>(silu * up));
+    }
+}
+
+template <typename T>
+__global__ void sigmoid_mul_kernel(const T* __restrict__ value,
+                                   const T* __restrict__ gate,
+                                   T* __restrict__ out,
+                                   size_t count) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const float v = to_float(value[i]);
+        const float g = to_float(gate[i]);
+        store_float(out + i, v * sigmoid_f32(g));
+    }
+}
+
+template <typename T>
+__global__ void rope_kernel(T* __restrict__ data,
+                            uint64_t heads,
+                            uint64_t head_dim,
+                            uint64_t rotary_dim,
+                            const float* __restrict__ cache,
+                            const uint32_t* __restrict__ positions,
+                            uint64_t tokens,
+                            int interleaved,
+                            size_t total_pairs) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const uint64_t half = rotary_dim / 2;
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total_pairs; index += stride) {
+        const uint64_t pair = static_cast<uint64_t>(index) % half;
+        const uint64_t tmp = static_cast<uint64_t>(index) / half;
+        const uint64_t head = tmp % heads;
+        const uint64_t token = tmp / heads;
+        const uint64_t position = positions[token];
+        const size_t cache_base = static_cast<size_t>(position * rotary_dim);
+        const double cos_value = static_cast<double>(cache[cache_base + pair]);
+        const double sin_value =
+            static_cast<double>(cache[cache_base + half + pair]);
+        const uint64_t first =
+            interleaved != 0 ? (pair * 2) : pair;
+        const uint64_t second =
+            interleaved != 0 ? (pair * 2 + 1) : (pair + half);
+        const size_t base =
+            static_cast<size_t>((token * heads + head) * head_dim);
+        const size_t first_index = base + static_cast<size_t>(first);
+        const size_t second_index = base + static_cast<size_t>(second);
+        const double x1 = static_cast<double>(to_float(data[first_index]));
+        const double x2 = static_cast<double>(to_float(data[second_index]));
+        const double y1 = x1 * cos_value - x2 * sin_value;
+        const double y2 = x2 * cos_value + x1 * sin_value;
+        store_float(data + first_index, static_cast<float>(y1));
+        store_float(data + second_index, static_cast<float>(y2));
+    }
+}
+
+template <typename T>
+__global__ void kv_cache_write_kernel(const T* __restrict__ k,
+                                      const T* __restrict__ v,
+                                      T* __restrict__ k_cache,
+                                      T* __restrict__ v_cache,
+                                      const int32_t* __restrict__ slot_mapping,
+                                      uint64_t stride_per_token,
+                                      size_t total) {
+    const size_t grid_stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += grid_stride) {
+        const size_t token = index / static_cast<size_t>(stride_per_token);
+        const size_t elem = index % static_cast<size_t>(stride_per_token);
+        const int32_t slot = slot_mapping[token];
+        if (slot < 0) {
+            continue;
+        }
+        const size_t dst =
+            static_cast<size_t>(slot) * static_cast<size_t>(stride_per_token) + elem;
+        k_cache[dst] = k[index];
+        v_cache[dst] = v[index];
+    }
+}
+
+constexpr int kGemvWarps = 8;
+constexpr uint64_t kGemvMaxSharedK = 8192;
+
+/* Decode / single-row GEMV: one warp per output row, weight rows are
+ * contiguous so lanes stream them with float4 loads while the activation row
+ * is cached once per block in shared memory. */
+template <typename T>
+__global__ void gemm_gemv_kernel(const T* __restrict__ a,
+                                 const float* __restrict__ weight,
+                                 T* __restrict__ c,
+                                 const T* __restrict__ bias,
+                                 int has_bias,
+                                 uint64_t n,
+                                 uint64_t k,
+                                 float alpha,
+                                 float beta,
+                                 int use_shared) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    float* shared_x = reinterpret_cast<float*>(smem_raw);
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    if (use_shared != 0) {
+        for (uint64_t col = tid; col < k; col += blockDim.x) {
+            shared_x[col] = to_float(a[col]);
+        }
+        __syncthreads();
+    }
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * kGemvWarps + warp;
+    if (row >= n) {
+        return;
+    }
+    const float* w = weight + row * k;
+    float sum = 0.0f;
+    if (use_shared != 0) {
+        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+            const uint64_t vec_cols = k & ~static_cast<uint64_t>(3);
+            const float4* w4 = reinterpret_cast<const float4*>(w);
+            const float4* x4 = reinterpret_cast<const float4*>(shared_x);
+            for (uint64_t col = static_cast<uint64_t>(lane) * 4; col < vec_cols;
+                 col += 128) {
+                const float4 wv = w4[col >> 2];
+                const float4 xv = x4[col >> 2];
+                sum = fmaf(wv.x, xv.x, sum);
+                sum = fmaf(wv.y, xv.y, sum);
+                sum = fmaf(wv.z, xv.z, sum);
+                sum = fmaf(wv.w, xv.w, sum);
+            }
+            for (uint64_t col = vec_cols + lane; col < k; col += 32) {
+                sum = fmaf(w[col], shared_x[col], sum);
+            }
+        } else {
+            for (uint64_t col = lane; col < k; col += 32) {
+                sum = fmaf(w[col], shared_x[col], sum);
+            }
+        }
+    } else {
+        for (uint64_t col = lane; col < k; col += 32) {
+            sum = fmaf(w[col], to_float(a[col]), sum);
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        double value = static_cast<double>(alpha) * static_cast<double>(sum);
+        if (beta != 0.0f) {
+            value += static_cast<double>(beta) *
+                     static_cast<double>(to_float(c[row]));
+        }
+        if (has_bias != 0) {
+            value += static_cast<double>(to_float(bias[row]));
+        }
+        store_float(c + row, static_cast<float>(value));
+    }
+}
+
+constexpr int kGemmTileK = 32;
+constexpr int kGemmPad = 4;
+
+/* Prefill / multi-row tiled GEMM with register blocking (RowsPerThread x
+ * ColsPerThread outputs per thread, 256 threads, TileM x TileN block tile,
+ * 32-deep K stage). Weight and activation tiles are staged transposed in
+ * padded shared memory so the inner loop issues vector loads and
+ * outer-product FMAs. */
+template <typename T, int TileM, int TileN, int RowsPerThread,
+          int ColsPerThread, int BlockThreads>
+__global__ void gemm_tiled_kernel(const T* __restrict__ a,
+                                  const float* __restrict__ weight,
+                                  T* __restrict__ c,
+                                  const T* __restrict__ bias,
+                                  int has_bias,
+                                  uint64_t m,
+                                  uint64_t n,
+                                  uint64_t k,
+                                  float alpha,
+                                  float beta) {
+    static_assert(RowsPerThread % 4 == 0,
+                  "RowsPerThread must be a multiple of 4");
+    static_assert(ColsPerThread == 1 || ColsPerThread == 2 ||
+                      ColsPerThread == 4,
+                  "ColsPerThread must be 1, 2, or 4");
+    static_assert(BlockThreads ==
+                      (TileM / RowsPerThread) * (TileN / ColsPerThread),
+                  "block thread count must cover the output tile");
+    constexpr unsigned kThreadCols = TileN / ColsPerThread;
+    __shared__ __align__(16) float a_tile[kGemmTileK][TileM + kGemmPad];
+    __shared__ __align__(16) float w_tile[kGemmTileK][TileN + kGemmPad];
+    const unsigned tid = threadIdx.x;
+    const unsigned row_thread = tid / kThreadCols;
+    const unsigned col_thread = tid % kThreadCols;
+    const uint64_t m0 = static_cast<uint64_t>(blockIdx.y) * TileM;
+    const uint64_t n0 = static_cast<uint64_t>(blockIdx.x) * TileN;
+    const unsigned r_base = row_thread * RowsPerThread;
+    const unsigned c_base = col_thread * ColsPerThread;
+    float acc[RowsPerThread][ColsPerThread];
+#pragma unroll
+    for (int i = 0; i < RowsPerThread; ++i) {
+#pragma unroll
+        for (int j = 0; j < ColsPerThread; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+    for (uint64_t k0 = 0; k0 < k; k0 += kGemmTileK) {
+        for (unsigned idx = tid; idx < TileM * kGemmTileK;
+             idx += BlockThreads) {
+            const unsigned r = idx / kGemmTileK;
+            const unsigned kk = idx % kGemmTileK;
+            const uint64_t gm = m0 + r;
+            const uint64_t gk = k0 + kk;
+            float value = 0.0f;
+            if (gm < m && gk < k) {
+                value = to_float(a[gm * k + gk]);
+            }
+            a_tile[kk][r] = value;
+        }
+        for (unsigned idx = tid; idx < TileN * kGemmTileK;
+             idx += BlockThreads) {
+            const unsigned col = idx / kGemmTileK;
+            const unsigned kk = idx % kGemmTileK;
+            const uint64_t gn = n0 + col;
+            const uint64_t gk = k0 + kk;
+            float value = 0.0f;
+            if (gn < n && gk < k) {
+                value = weight[gn * k + gk];
+            }
+            w_tile[kk][col] = value;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kGemmTileK; ++kk) {
+            float wv[ColsPerThread];
+            if constexpr (ColsPerThread == 4) {
+                const float4 packed = *reinterpret_cast<const float4*>(
+                    &w_tile[kk][c_base]);
+                wv[0] = packed.x;
+                wv[1] = packed.y;
+                wv[2] = packed.z;
+                wv[3] = packed.w;
+            } else if constexpr (ColsPerThread == 2) {
+                const float2 packed = *reinterpret_cast<const float2*>(
+                    &w_tile[kk][c_base]);
+                wv[0] = packed.x;
+                wv[1] = packed.y;
+            } else {
+                wv[0] = w_tile[kk][c_base];
+            }
+#pragma unroll
+            for (int ig = 0; ig < RowsPerThread; ig += 4) {
+                const float4 packed = *reinterpret_cast<const float4*>(
+                    &a_tile[kk][r_base + ig]);
+                const float av[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+#pragma unroll
+                    for (int j = 0; j < ColsPerThread; ++j) {
+                        acc[ig + ii][j] =
+                            fmaf(av[ii], wv[j], acc[ig + ii][j]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t row_base = m0 + r_base;
+    const uint64_t col_base = n0 + c_base;
+#pragma unroll
+    for (int i = 0; i < RowsPerThread; ++i) {
+        const uint64_t row = row_base + i;
+        if (row >= m) {
+            continue;
+        }
+#pragma unroll
+        for (int j = 0; j < ColsPerThread; ++j) {
+            const uint64_t col = col_base + j;
+            if (col >= n) {
+                continue;
+            }
+            const size_t index = static_cast<size_t>(row * n + col);
+            double value =
+                static_cast<double>(alpha) * static_cast<double>(acc[i][j]);
+            if (beta != 0.0f) {
+                value += static_cast<double>(beta) *
+                         static_cast<double>(to_float(c[index]));
+            }
+            if (has_bias != 0) {
+                value += static_cast<double>(to_float(bias[col]));
+            }
+            store_float(c + index, static_cast<float>(value));
+        }
+    }
+}
+
+template <typename T>
+__global__ void gemm_fallback_kernel(const T* __restrict__ a,
+                                     const float* __restrict__ weight,
+                                     T* __restrict__ c,
+                                     const T* __restrict__ bias,
+                                     int has_bias,
+                                     uint64_t m,
+                                     uint64_t n,
+                                     uint64_t k,
+                                     float alpha,
+                                     float beta,
+                                     size_t total) {
+    const size_t grid_stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index =
+             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += grid_stride) {
+        const uint64_t row = static_cast<uint64_t>(index) / n;
+        const uint64_t col = static_cast<uint64_t>(index) % n;
+        const size_t a_base = static_cast<size_t>(row * k);
+        const size_t w_base = static_cast<size_t>(col * k);
+        float sum = 0.0f;
+        for (uint64_t kk = 0; kk < k; ++kk) {
+            sum = fmaf(to_float(a[a_base + kk]), weight[w_base + kk], sum);
+        }
+        double value = static_cast<double>(alpha) * static_cast<double>(sum);
+        if (beta != 0.0f) {
+            value += static_cast<double>(beta) *
+                     static_cast<double>(to_float(c[index]));
+        }
+        if (has_bias != 0) {
+            value += static_cast<double>(to_float(bias[col]));
+        }
+        store_float(c + index, static_cast<float>(value));
+    }
+}
+
+template <typename T>
+__global__ void argmax_kernel(const T* __restrict__ logits,
+                              uint32_t* __restrict__ out_indices,
+                              float* __restrict__ out_values,
+                              int has_values,
+                              uint64_t rows,
+                              uint64_t vocab) {
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         row < rows;
+         row += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        const size_t base = static_cast<size_t>(row * vocab);
+        uint32_t best_index = 0;
+        float best_value = -INFINITY;
+        bool found = false;
+        for (uint64_t col = 0; col < vocab; ++col) {
+            const float value = to_float(logits[base + col]);
+            if (isnan(value)) {
+                continue;
+            }
+            if (!found || value > best_value) {
+                best_value = value;
+                best_index = static_cast<uint32_t>(col);
+                found = true;
+            }
+        }
+        if (!found) {
+            best_index = 0;
+            best_value = NAN;
+        }
+        out_indices[row] = best_index;
+        if (has_values != 0) {
+            out_values[row] = best_value;
+        }
+    }
+}
+
+GemmTileShape choose_gemm_dense_tile(uint64_t m,
+                                     uint64_t n,
+                                     uint64_t k) {
+    (void)k;
+    if (m <= 16) {
+        return kGemmTile16x64;
+    }
+    if (m <= 32) {
+        return kGemmTile32x64;
+    }
+    const uint64_t sm_count = current_device_sm_count();
+    if (m <= 64) {
+        if (n <= 1024) {
+            return kGemmTile32x64;
+        }
+        const uint64_t blocks_64x64 = gemm_tile_blocks(m, n, 64, 64);
+        if (sm_count != 0 && blocks_64x64 < sm_count &&
+            gemm_tile_blocks(m, n, 32, 64) >= sm_count) {
+            return kGemmTile32x64;
+        }
+        return kGemmTile64x64;
+    }
+    if (m < 128) {
+        const uint64_t blocks_64x128 = gemm_tile_blocks(m, n, 64, 128);
+        if (n >= 2048 && gemm_tile_fits_device(blocks_64x128, sm_count)) {
+            return kGemmTile64x128;
+        }
+        const uint64_t blocks_64x64 = gemm_tile_blocks(m, n, 64, 64);
+        if (sm_count != 0 && blocks_64x64 < sm_count &&
+            gemm_tile_blocks(m, n, 32, 64) >= sm_count) {
+            return kGemmTile32x64;
+        }
+        return kGemmTile64x64;
+    }
+    if (n <= 1024 && m >= 256 &&
+        gemm_tile_fits_device(gemm_tile_blocks(m, n, 64, 128), sm_count)) {
+        return kGemmTile64x128;
+    }
+    if (m >= 512 && n >= 2048 &&
+        gemm_tile_fits_device(gemm_tile_blocks(m, n, 128, 128), sm_count)) {
+        return kGemmTile128x128;
+    }
+    if (gemm_tile_fits_device(gemm_tile_blocks(m, n, 128, 64), sm_count)) {
+        return kGemmTile128x64;
+    }
+    if (gemm_tile_fits_device(gemm_tile_blocks(m, n, 64, 64), sm_count)) {
+        return kGemmTile64x64;
+    }
+    return kGemmTile32x64;
+}
+
+template <typename T, int TileM, int TileN, int RowsPerThread,
+          int ColsPerThread, int BlockThreads>
+KestrelStatus launch_gemm_tiled(const void* a,
+                               const float* weight,
+                               void* c,
+                               const void* bias,
+                               int has_bias,
+                               uint64_t m,
+                               uint64_t n,
+                               uint64_t k,
+                               float alpha,
+                               float beta,
+                               cudaStream_t stream) {
+    const uint64_t n_tiles = (n + TileN - 1) / TileN;
+    const uint64_t m_tiles = (m + TileM - 1) / TileM;
+    if (n_tiles == 0 || n_tiles > 0x7FFFFFFFu || m_tiles > 65535u) {
+        const size_t total = static_cast<size_t>(m * n);
+        const unsigned blocks = grid_stride_blocks(total);
+        gemm_fallback_kernel<T><<<blocks, 256, 0, stream>>>(
+            static_cast<const T*>(a), weight, static_cast<T*>(c),
+            static_cast<const T*>(bias), has_bias, m, n, k, alpha, beta,
+            total);
+        return check_kernel_launch();
+    }
+    const dim3 grid(static_cast<unsigned>(n_tiles),
+                    static_cast<unsigned>(m_tiles));
+    gemm_tiled_kernel<T, TileM, TileN, RowsPerThread, ColsPerThread,
+                      BlockThreads><<<grid, BlockThreads, 0, stream>>>(
+        static_cast<const T*>(a), weight, static_cast<T*>(c),
+        static_cast<const T*>(bias), has_bias, m, n, k, alpha, beta);
+    return check_kernel_launch();
+}
+
+template <typename T>
+KestrelStatus launch_gemm_tiled_typed(const void* a,
+                                     const float* weight,
+                                     void* c,
+                                     const void* bias,
+                                     int has_bias,
+                                     uint64_t m,
+                                     uint64_t n,
+                                     uint64_t k,
+                                     float alpha,
+                                     float beta,
+                                     cudaStream_t stream) {
+    switch (choose_gemm_dense_tile(m, n, k)) {
+        case kGemmTile16x64:
+            return launch_gemm_tiled<T, 16, 64, 4, 2, 128>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case kGemmTile32x64:
+            return launch_gemm_tiled<T, 32, 64, 4, 4, 128>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case kGemmTile64x64:
+            return launch_gemm_tiled<T, 64, 64, 4, 4, 256>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case kGemmTile64x128:
+            return launch_gemm_tiled<T, 64, 128, 8, 4, 256>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case kGemmTile128x64:
+            return launch_gemm_tiled<T, 128, 64, 8, 4, 256>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case kGemmTile128x128:
+            return launch_gemm_tiled<T, 128, 128, 8, 4, 512>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+    }
+    return KESTREL_ERR_UNSUPPORTED;
+}
+
+template <typename T>
+KestrelStatus launch_kernel_by_type_convert_to_f32(const void* src,
+                                                  float* dst,
+                                                  uint64_t count,
+                                                  cudaStream_t stream) {
+    const auto* ptr = static_cast<const T*>(src);
+    const unsigned blocks = grid_stride_blocks(static_cast<size_t>(count));
+    convert_to_f32_kernel<T><<<blocks, 256, 0, stream>>>(
+        ptr, dst, static_cast<size_t>(count));
+    return check_kernel_launch();
+}
+
+}  // namespace
+
+KestrelStatus launch_convert_to_f32(const void* src,
+                                   uint32_t src_dtype,
+                                   float* dst,
+                                   uint64_t count,
+                                   cudaStream_t stream) {
+    if (count == 0) {
+        return KESTREL_OK;
+    }
+    switch (src_dtype) {
+        case KESTREL_DTYPE_F32:
+            return launch_kernel_by_type_convert_to_f32<float>(src, dst, count,
+                                                               stream);
+        case KESTREL_DTYPE_F16:
+            return launch_kernel_by_type_convert_to_f32<__half>(src, dst, count,
+                                                                stream);
+        case KESTREL_DTYPE_BF16:
+            return launch_kernel_by_type_convert_to_f32<__nv_bfloat16>(
+                src, dst, count, stream);
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+}
+
+KestrelStatus launch_convert_from_f32(const float* src,
+                                     uint32_t dst_dtype,
+                                     void* dst,
+                                     uint64_t count,
+                                     cudaStream_t stream) {
+    if (count == 0) {
+        return KESTREL_OK;
+    }
+    const unsigned blocks = grid_stride_blocks(static_cast<size_t>(count));
+    switch (dst_dtype) {
+        case KESTREL_DTYPE_F32: {
+            auto* ptr = static_cast<float*>(dst);
+            // F32 conversion is a plain copy.
+            cudaError_t error = cudaMemcpyAsync(
+                ptr, src, static_cast<size_t>(count) * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream);
+            return cuda_to_status(error);
+        }
+        case KESTREL_DTYPE_F16: {
+            auto* ptr = static_cast<__half*>(dst);
+            convert_from_f32_kernel<__half><<<blocks, 256, 0, stream>>>(
+                src, ptr, static_cast<size_t>(count));
+            return check_kernel_launch();
+        }
+        case KESTREL_DTYPE_BF16: {
+            auto* ptr = static_cast<__nv_bfloat16*>(dst);
+            convert_from_f32_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                src, ptr, static_cast<size_t>(count));
+            return check_kernel_launch();
+        }
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+}
+
+KestrelStatus launch_embedding_lookup(const uint32_t* token_ids,
+                                     const float* weight,
+                                     void* out,
+                                     uint32_t dtype,
+                                     uint64_t tokens,
+                                     uint64_t hidden,
+                                     uint64_t vocab,
+                                     cudaStream_t stream) {
+    (void)vocab;
+    if (tokens == 0 || hidden == 0) {
+        return KESTREL_OK;
+    }
+    const size_t total = static_cast<size_t>(tokens * hidden);
+    const unsigned blocks = grid_stride_blocks(total);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            embedding_lookup_kernel<float><<<blocks, 256, 0, stream>>>(
+                token_ids, weight, static_cast<float*>(out), total, hidden);
+            break;
+        case KESTREL_DTYPE_F16:
+            embedding_lookup_kernel<__half><<<blocks, 256, 0, stream>>>(
+                token_ids, weight, static_cast<__half*>(out), total, hidden);
+            break;
+        case KESTREL_DTYPE_BF16:
+            embedding_lookup_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                token_ids, weight, static_cast<__nv_bfloat16*>(out), total,
+                hidden);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_rms_norm(const void* input,
+                             const void* weight,
+                             void* out,
+                             uint32_t dtype,
+                             uint64_t rows,
+                             uint64_t hidden,
+                             float eps,
+                             cudaStream_t stream) {
+    if (rows == 0) {
+        return KESTREL_OK;
+    }
+    const unsigned blocks =
+        rows > 65535 ? 65535u : static_cast<unsigned>(rows);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            rms_norm_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(input),
+                static_cast<const float*>(weight),
+                static_cast<float*>(out), rows, hidden, eps);
+            break;
+        case KESTREL_DTYPE_F16:
+            rms_norm_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(input),
+                static_cast<const __half*>(weight),
+                static_cast<__half*>(out), rows, hidden, eps);
+            break;
+        case KESTREL_DTYPE_BF16:
+            rms_norm_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input),
+                static_cast<const __nv_bfloat16*>(weight),
+                static_cast<__nv_bfloat16*>(out), rows, hidden, eps);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_add(const void* a,
+                        const void* b,
+                        void* out,
+                        uint32_t dtype,
+                        uint64_t numel,
+                        cudaStream_t stream) {
+    if (numel == 0) {
+        return KESTREL_OK;
+    }
+    const size_t total = static_cast<size_t>(numel);
+    const unsigned blocks = grid_stride_blocks(total);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            add_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(a), static_cast<const float*>(b),
+                static_cast<float*>(out), total);
+            break;
+        case KESTREL_DTYPE_F16:
+            add_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(a), static_cast<const __half*>(b),
+                static_cast<__half*>(out), total);
+            break;
+        case KESTREL_DTYPE_BF16:
+            add_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a),
+                static_cast<const __nv_bfloat16*>(b),
+                static_cast<__nv_bfloat16*>(out), total);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_silu_and_mul(const void* input,
+                                 void* out,
+                                 uint32_t dtype,
+                                 uint64_t rows,
+                                 uint64_t width,
+                                 cudaStream_t stream) {
+    if (rows == 0 || width == 0) {
+        return KESTREL_OK;
+    }
+    const size_t total = static_cast<size_t>(rows * width);
+    const unsigned blocks = grid_stride_blocks(total);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            silu_and_mul_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(input), static_cast<float*>(out),
+                total, width);
+            break;
+        case KESTREL_DTYPE_F16:
+            silu_and_mul_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(input), static_cast<__half*>(out),
+                total, width);
+            break;
+        case KESTREL_DTYPE_BF16:
+            silu_and_mul_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input),
+                static_cast<__nv_bfloat16*>(out), total, width);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_sigmoid_mul(const void* value,
+                                const void* gate,
+                                void* out,
+                                uint32_t dtype,
+                                uint64_t numel,
+                                cudaStream_t stream) {
+    if (numel == 0) {
+        return KESTREL_OK;
+    }
+    const size_t total = static_cast<size_t>(numel);
+    const unsigned blocks = grid_stride_blocks(total);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            sigmoid_mul_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(value),
+                static_cast<const float*>(gate), static_cast<float*>(out),
+                total);
+            break;
+        case KESTREL_DTYPE_F16:
+            sigmoid_mul_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(value),
+                static_cast<const __half*>(gate), static_cast<__half*>(out),
+                total);
+            break;
+        case KESTREL_DTYPE_BF16:
+            sigmoid_mul_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(value),
+                static_cast<const __nv_bfloat16*>(gate),
+                static_cast<__nv_bfloat16*>(out), total);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_rope(void* q,
+                         uint64_t q_heads,
+                         void* k,
+                         uint64_t k_heads,
+                         int has_k,
+                         const uint32_t* positions,
+                         const float* cache,
+                         uint32_t dtype,
+                         uint64_t tokens,
+                         uint64_t head_dim,
+                         uint64_t rotary_dim,
+                         int interleaved,
+                         cudaStream_t stream) {
+    if (tokens == 0) {
+        return KESTREL_OK;
+    }
+    const uint64_t half = rotary_dim / 2;
+    const uint64_t q_pairs = tokens * q_heads * half;
+    if (q_pairs > 0) {
+        const size_t total = static_cast<size_t>(q_pairs);
+        const unsigned blocks = grid_stride_blocks(total);
+        switch (dtype) {
+            case KESTREL_DTYPE_F32:
+                rope_kernel<float><<<blocks, 256, 0, stream>>>(
+                    static_cast<float*>(q), q_heads, head_dim, rotary_dim, cache,
+                    positions, tokens, interleaved, total);
+                break;
+            case KESTREL_DTYPE_F16:
+                rope_kernel<__half><<<blocks, 256, 0, stream>>>(
+                    static_cast<__half*>(q), q_heads, head_dim, rotary_dim,
+                    cache, positions, tokens, interleaved, total);
+                break;
+            case KESTREL_DTYPE_BF16:
+                rope_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                    static_cast<__nv_bfloat16*>(q), q_heads, head_dim,
+                    rotary_dim, cache, positions, tokens, interleaved, total);
+                break;
+            default:
+                return KESTREL_ERR_UNSUPPORTED;
+        }
+        KestrelStatus status = check_kernel_launch();
+        if (status != KESTREL_OK) {
+            return status;
+        }
+    }
+    if (has_k != 0 && k != nullptr) {
+        const uint64_t k_pairs = tokens * k_heads * half;
+        if (k_pairs > 0) {
+            const size_t total = static_cast<size_t>(k_pairs);
+            const unsigned blocks = grid_stride_blocks(total);
+            switch (dtype) {
+                case KESTREL_DTYPE_F32:
+                    rope_kernel<float><<<blocks, 256, 0, stream>>>(
+                        static_cast<float*>(k), k_heads, head_dim, rotary_dim,
+                        cache, positions, tokens, interleaved, total);
+                    break;
+                case KESTREL_DTYPE_F16:
+                    rope_kernel<__half><<<blocks, 256, 0, stream>>>(
+                        static_cast<__half*>(k), k_heads, head_dim, rotary_dim,
+                        cache, positions, tokens, interleaved, total);
+                    break;
+                case KESTREL_DTYPE_BF16:
+                    rope_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                        static_cast<__nv_bfloat16*>(k), k_heads, head_dim,
+                        rotary_dim, cache, positions, tokens, interleaved, total);
+                    break;
+                default:
+                    return KESTREL_ERR_UNSUPPORTED;
+            }
+            return check_kernel_launch();
+        }
+    }
+    return KESTREL_OK;
+}
+
+KestrelStatus launch_kv_cache_write(const void* k,
+                                   const void* v,
+                                   void* k_cache,
+                                   void* v_cache,
+                                   const int32_t* slot_mapping,
+                                   uint32_t dtype,
+                                   uint64_t num_tokens,
+                                   uint64_t num_blocks,
+                                   uint64_t block_size,
+                                   uint64_t num_kv_heads,
+                                   uint64_t head_dim,
+                                   cudaStream_t stream) {
+    (void)num_blocks;
+    (void)block_size;
+    if (num_tokens == 0) {
+        return KESTREL_OK;
+    }
+    const uint64_t stride = num_kv_heads * head_dim;
+    if (stride == 0) {
+        return KESTREL_OK;
+    }
+    const size_t total = static_cast<size_t>(num_tokens * stride);
+    const unsigned blocks = grid_stride_blocks(total);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            kv_cache_write_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(k), static_cast<const float*>(v),
+                static_cast<float*>(k_cache), static_cast<float*>(v_cache),
+                slot_mapping, stride, total);
+            break;
+        case KESTREL_DTYPE_F16:
+            kv_cache_write_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(k), static_cast<const __half*>(v),
+                static_cast<__half*>(k_cache), static_cast<__half*>(v_cache),
+                slot_mapping, stride, total);
+            break;
+        case KESTREL_DTYPE_BF16:
+            kv_cache_write_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v),
+                static_cast<__nv_bfloat16*>(k_cache),
+                static_cast<__nv_bfloat16*>(v_cache), slot_mapping, stride,
+                total);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+KestrelStatus launch_gemm(const void* a,
+                         const float* weight,
+                         void* c,
+                         const void* bias,
+                         int has_bias,
+                         uint32_t dtype,
+                         uint64_t m,
+                         uint64_t n,
+                         uint64_t k,
+                         float alpha,
+                         float beta,
+                         cudaStream_t stream) {
+    if (m == 0 || n == 0) {
+        return KESTREL_OK;
+    }
+    if (m == 1) {
+        const unsigned blocks = static_cast<unsigned>(
+            (n + kGemvWarps - 1) / kGemvWarps);
+        const int use_shared = k <= kGemvMaxSharedK ? 1 : 0;
+        const size_t shared_bytes =
+            use_shared != 0 ? static_cast<size_t>(k) * sizeof(float) : 0;
+        const unsigned threads = kGemvWarps * 32;
+        switch (dtype) {
+            case KESTREL_DTYPE_F32:
+                gemm_gemv_kernel<float><<<blocks, threads, shared_bytes,
+                                          stream>>>(
+                    static_cast<const float*>(a), weight,
+                    static_cast<float*>(c), static_cast<const float*>(bias),
+                    has_bias, n, k, alpha, beta, use_shared);
+                break;
+            case KESTREL_DTYPE_F16:
+                gemm_gemv_kernel<__half><<<blocks, threads, shared_bytes,
+                                           stream>>>(
+                    static_cast<const __half*>(a), weight,
+                    static_cast<__half*>(c),
+                    static_cast<const __half*>(bias), has_bias, n, k, alpha,
+                    beta, use_shared);
+                break;
+            case KESTREL_DTYPE_BF16:
+                gemm_gemv_kernel<__nv_bfloat16>
+                    <<<blocks, threads, shared_bytes, stream>>>(
+                        static_cast<const __nv_bfloat16*>(a), weight,
+                        static_cast<__nv_bfloat16*>(c),
+                        static_cast<const __nv_bfloat16*>(bias), has_bias, n,
+                        k, alpha, beta, use_shared);
+                break;
+            default:
+                return KESTREL_ERR_UNSUPPORTED;
+        }
+        return check_kernel_launch();
+    }
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            return launch_gemm_tiled_typed<float>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case KESTREL_DTYPE_F16:
+            return launch_gemm_tiled_typed<__half>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        case KESTREL_DTYPE_BF16:
+            return launch_gemm_tiled_typed<__nv_bfloat16>(
+                a, weight, c, bias, has_bias, m, n, k, alpha, beta, stream);
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+}
+
+KestrelStatus launch_argmax(const void* logits,
+                           uint32_t dtype,
+                           uint32_t* out_indices,
+                           float* out_values,
+                           int has_values,
+                           uint64_t rows,
+                           uint64_t vocab,
+                           cudaStream_t stream) {
+    if (rows == 0) {
+        return KESTREL_OK;
+    }
+    const unsigned blocks =
+        rows > 65535 ? 65535u : static_cast<unsigned>(rows);
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            argmax_kernel<float><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(logits), out_indices, out_values,
+                has_values, rows, vocab);
+            break;
+        case KESTREL_DTYPE_F16:
+            argmax_kernel<__half><<<blocks, 256, 0, stream>>>(
+                static_cast<const __half*>(logits), out_indices, out_values,
+                has_values, rows, vocab);
+            break;
+        case KESTREL_DTYPE_BF16:
+            argmax_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(logits), out_indices,
+                out_values, has_values, rows, vocab);
+            break;
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+    return check_kernel_launch();
+}
+
+}  // namespace kestrel_nvidia

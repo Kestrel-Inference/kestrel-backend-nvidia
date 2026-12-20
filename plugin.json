@@ -1,0 +1,15 @@
+{
+  "name": "kestrel-backend-nvidia",
+  "pluginVersion": "1.0.0",
+  "abiMajor": 1,
+  "abiMinor": 0,
+  "vendor": "nvidia",
+  "arch": "__KESTREL_NVIDIA_ARCH__",
+  "library": {
+    "windowsX64": "kestrel_backend_nvidia_v1.dll",
+    "linuxX64": "libkestrel_backend_nvidia_v1.so",
+    "linuxArm64": "libkestrel_backend_nvidia_v1.so",
+    "macosArm64": "libkestrel_backend_nvidia_v1.dylib"
+  },
+  "runtimeDependencies": ["cuda-runtime>=13.4"]
+}
