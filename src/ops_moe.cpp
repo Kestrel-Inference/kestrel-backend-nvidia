@@ -4,6 +4,7 @@
 #include "native_quant.h"
 #include "validation.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -116,6 +117,50 @@ uint64_t host_scale_bytes_for_pool(const KestrelExpertPool* pool,
                ? payload_scale_bytes + 4u
                : payload_scale_bytes;
 }
+
+// Pageable NVFP4 sources need a CPU staging copy before PCIe transfer.
+// Start DMA on the first chunk while the driver stages subsequent chunks.
+// Pinned buffers can go straight to DMA in one submission.
+struct ExpertCopies {
+    cudaStream_t stream;
+    bool nvfp4;
+    cudaError_t error = cudaSuccess;
+
+    void operator()(void* dst, const void* src, uint64_t bytes) {
+        if (error != cudaSuccess || bytes == 0) {
+            return;
+        }
+        constexpr size_t chunk = 128 * 1024;
+        size_t remaining = static_cast<size_t>(bytes);
+        size_t limit = remaining;
+        if (nvfp4 && remaining > chunk) {
+            cudaPointerAttributes attrs{};
+            error = cudaPointerGetAttributes(&attrs, src);
+            if (error != cudaSuccess) {
+                return;
+            }
+            if (attrs.type == cudaMemoryTypeUnregistered) {
+                limit = chunk;
+            }
+        }
+        auto* out = static_cast<uint8_t*>(dst);
+        const auto* in = static_cast<const uint8_t*>(src);
+        while (remaining > 0 && error == cudaSuccess) {
+            const size_t count = std::min(remaining, limit);
+            error = cudaMemcpyAsync(out, in, count, cudaMemcpyHostToDevice, stream);
+            remaining -= count;
+            out += count;
+            in += count;
+        }
+    }
+
+    KestrelStatus finish() const {
+        // The caller owns the host buffers only until this ABI call returns.
+        // Drain earlier submissions on failure and preserve the first error.
+        const cudaError_t sync = cudaStreamSynchronize(stream);
+        return cuda_to_status(error == cudaSuccess ? sync : error);
+    }
+};
 
 KestrelStatus validate_host_quant_matrix(
     const KestrelHostQuantMatrix* matrix,
@@ -950,15 +995,7 @@ KestrelStatus api_expert_pool_upload(KestrelContext* context,
                 ? nullptr
                 : static_cast<uint8_t*>(pool->down_scales) +
                       static_cast<size_t>(down_scale_offset);
-        cudaError_t error = cudaSuccess;
-        auto issue_copy = [&](void* dst, const void* src, uint64_t bytes) {
-            if (error != cudaSuccess || bytes == 0) {
-                return;
-            }
-            error = cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes),
-                                    cudaMemcpyHostToDevice,
-                                    stream->cuda_stream);
-        };
+        ExpertCopies issue_copy{stream->cuda_stream, pool->quant_kind == KESTREL_QUANT_NVFP4};
         issue_copy(gate_up_data_dst, gate_up->data,
                    pool->gate_up_data_bytes);
         issue_copy(gate_up_scales_dst, gate_up->scales,
@@ -975,18 +1012,7 @@ KestrelStatus api_expert_pool_upload(KestrelContext* context,
                            pool->down_scale_bytes,
                        4u);
         }
-        if (error != cudaSuccess) {
-            /* Drain any earlier queued copy before returning so host buffers
-             * need not outlive this call even on failure. */
-            (void)cudaStreamSynchronize(stream->cuda_stream);
-            return cuda_to_status(error);
-        }
-        /* Host pointers are valid only during this ABI call and may be
-         * pageable or pinned, so the single batched stream sync is required
-         * before returning; it also makes the slot visible to subsequent
-         * work on this stream without extra per-copy synchronization. */
-        error = cudaStreamSynchronize(stream->cuda_stream);
-        return cuda_to_status(error);
+        return issue_copy.finish();
     });
 }
 
@@ -1089,16 +1115,8 @@ KestrelStatus api_expert_pool_upload_batch(
         if (status != KESTREL_OK) {
             return status;
         }
-        cudaError_t error = cudaSuccess;
-        auto issue_copy = [&](void* dst, const void* src, uint64_t bytes) {
-            if (error != cudaSuccess || bytes == 0) {
-                return;
-            }
-            error = cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes),
-                                    cudaMemcpyHostToDevice,
-                                    stream->cuda_stream);
-        };
-        for (uint64_t index = 0; index < count && error == cudaSuccess;
+        ExpertCopies issue_copy{stream->cuda_stream, pool->quant_kind == KESTREL_QUANT_NVFP4};
+        for (uint64_t index = 0; index < count && issue_copy.error == cudaSuccess;
              ++index) {
             const KestrelExpertUpload& entry = uploads[index];
             const UploadPlan& plan = plans[static_cast<size_t>(index)];
@@ -1138,17 +1156,7 @@ KestrelStatus api_expert_pool_upload_batch(
                            4u);
             }
         }
-        if (error != cudaSuccess) {
-            /* Drain copies already queued before returning so host buffers
-             * need not outlive this call; earlier slots may have been
-             * partially updated (runtime failures are not all-or-nothing). */
-            (void)cudaStreamSynchronize(stream->cuda_stream);
-            return cuda_to_status(error);
-        }
-        /* One sync covers the entire batch; host pointers are valid only
-         * during this call. */
-        error = cudaStreamSynchronize(stream->cuda_stream);
-        return cuda_to_status(error);
+        return issue_copy.finish();
     });
 }
 

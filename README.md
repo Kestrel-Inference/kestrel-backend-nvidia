@@ -68,6 +68,28 @@ for name in nvfp4_decode nvfp4_mma nvfp4_prefill; do
 done
 ```
 
+## NVFP4 expert uploads
+
+Large pageable NVFP4 transfers use 128 KiB chunks to overlap driver
+staging with PCIe traffic. Pinned buffers keep one DMA submission per
+segment. The plugin validates the complete batch before copying and drains
+the stream once on return, including failures after submission.
+
+On Linux, the following check uses the built plugin. It reads back the
+packed bytes, group scales and FP32 scale trailers, checks a partial final
+chunk and rejects an invalid last entry without changing earlier slots.
+It reports elapsed host time including synchronization for one, four and
+eight experts of 1,769,480 bytes each. Each case runs ten warmups and
+100 measured uploads with pageable or pinned matrix data.
+
+```bash
+out=$(mktemp -d)
+nvcc -O2 -std=c++17 -arch=sm_120 '-DKESTREL_NVIDIA_ARCH_STR="sm_120"' \
+  -Iabi/include -Isrc tests/nvfp4_expert_upload.cu -Lbuild \
+  -lkestrel_backend_nvidia_v1 -o "$out/upload"
+LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" "$out/upload"
+```
+
 For single-sequence Glimmer BF16 queries with W4 KV, 128-channel heads and
 16-token blocks, short batches split the visible history across eight warps.
 Partial softmax results are merged in FP32. Larger batches use one warp per
