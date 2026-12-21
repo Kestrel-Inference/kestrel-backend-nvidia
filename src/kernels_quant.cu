@@ -62,18 +62,25 @@ __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
                                        uint64_t k,
                                        float alpha,
                                        float beta,
-                                       int use_shared) {
+                                       int use_shared,
+                                       int epilogue,
+                                       float divisor) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
+    __shared__ float int4_lut[16];
     float* shared_x = reinterpret_cast<float*>(smem_raw);
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u;
     const unsigned warp = tid >> 5;
+    if (tid < 16u) {
+        int4_lut[tid] =
+            static_cast<float>((static_cast<int>(tid) ^ 8) - 8);
+    }
     if (use_shared != 0) {
         for (uint64_t col = tid; col < k; col += blockDim.x) {
-            shared_x[col] = to_float(a[col]);
+            shared_x[col + ((col >> 5) << 2)] = to_float(a[col]);
         }
-        __syncthreads();
     }
+    __syncthreads();
     for (uint64_t row =
              static_cast<uint64_t>(blockIdx.x) * kGemvWarps + warp;
          row < n;
@@ -85,45 +92,73 @@ __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
             const uint64_t groups = k >> 5;
             const uint8_t* row_bytes = weight.qdata + row * (k >> 1);
             const uint16_t* row_scales = weight.scales + row * groups;
-            for (uint64_t group = 0; group < groups; ++group) {
-                const uint64_t col = (group << 5) + lane;
-                const uint8_t byte =
-                    row_bytes[(group << 4) + (lane >> 1)];
-                const uint32_t nibble =
-                    (lane & 1u) ? (byte >> 4) : (byte & 0x0Fu);
-                const float q = int4_nibble_to_f32(nibble);
+            const bool w_aligned =
+                (reinterpret_cast<uintptr_t>(row_bytes) & 15u) == 0;
+            const bool x_aligned =
+                (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+            for (uint64_t group = lane; group < groups; group += 32) {
+                const uint64_t col = group << 5;
+                const uint4 packed =
+                    load_uint4_safe(row_bytes + (group << 4), w_aligned);
                 const float scale = f16_bits_to_f32(row_scales[group]);
-                const float xv = use_shared != 0
-                                     ? shared_x[col]
-                                     : to_float(a[col]);
-                sum = fmaf(q * scale, xv, sum);
+                float xs[32];
+                if (use_shared != 0) {
+                    const uint64_t sidx = col + ((col >> 5) << 2);
+                    load_x16_values(shared_x + sidx, true, xs);
+                    load_x16_values(shared_x + sidx + 16, true, xs + 16);
+                } else {
+                    load_x16_values(a + col, x_aligned, xs);
+                    load_x16_values(a + col + 16, x_aligned, xs + 16);
+                }
+                sum += dot_int4_group32_lut(packed, xs, int4_lut) * scale;
             }
         } else if (weight.kind == KESTREL_QUANT_PER_CHANNEL) {
             const int8_t* row_data =
                 reinterpret_cast<const int8_t*>(weight.qdata) + row * k;
-            for (uint64_t col = lane; col < k; col += 32) {
-                const float q = static_cast<float>(row_data[col]);
-                const float xv = use_shared != 0
-                                     ? shared_x[col]
-                                     : to_float(a[col]);
-                sum = fmaf(q, xv, sum);
+            const bool w_aligned =
+                (reinterpret_cast<uintptr_t>(row_data) & 15u) == 0;
+            const bool x_aligned =
+                (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+            const uint64_t chunks = k >> 4;
+            float parts[4] = {};
+            for (uint64_t chunk = lane; chunk < chunks; chunk += 32) {
+                const uint64_t col = chunk << 4;
+                float wf[16];
+                float xf[16];
+                unpack_int8_16(row_data + col, w_aligned, wf);
+                if (use_shared != 0) {
+                    load_x16_values(shared_x + col + ((col >> 5) << 2), true, xf);
+                } else {
+                    load_x16_values(a + col, x_aligned, xf);
+                }
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    parts[i & 3] = fmaf(wf[i], xf[i], parts[i & 3]);
+                }
+            }
+            sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+            for (uint64_t col = (chunks << 4) + lane; col < k; col += 32) {
+                const float xv =
+                    use_shared != 0 ? shared_x[col + ((col >> 5) << 2)]
+                                    : to_float(a[col]);
+                sum = fmaf(static_cast<float>(row_data[col]), xv, sum);
             }
             if (k > 0) {
                 sum *= f16_bits_to_f32(weight.scales[row]);
             }
         } else if (native_device_is_weight_codec(weight.kind)) {
             for (uint64_t col = lane; col < k; col += 32) {
-                const float xv = use_shared != 0
-                                     ? shared_x[col]
-                                     : to_float(a[col]);
+                const float xv =
+                    use_shared != 0 ? shared_x[col + ((col >> 5) << 2)]
+                                    : to_float(a[col]);
                 sum = fmaf(native_weight_at(weight, row, col, k), xv, sum);
             }
         } else {
             const float* row_values = weight.values + row * k;
             for (uint64_t col = lane; col < k; col += 32) {
-                const float xv = use_shared != 0
-                                     ? shared_x[col]
-                                     : to_float(a[col]);
+                const float xv =
+                    use_shared != 0 ? shared_x[col + ((col >> 5) << 2)]
+                                    : to_float(a[col]);
                 sum = fmaf(row_values[col], xv, sum);
             }
         }
@@ -138,9 +173,295 @@ __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
             if (has_bias != 0) {
                 value += static_cast<double>(to_float(bias[row]));
             }
-            store_float(c + row, static_cast<float>(value));
+            float result = static_cast<float>(value);
+            if (epilogue == 1) {
+                result = silu_f32(static_cast<float>(
+                    static_cast<double>(result) / static_cast<double>(divisor)));
+            } else if (epilogue == 2) {
+                result = sigmoid_f32(result);
+            } else if (epilogue == 3) {
+                result = 2.0f * sigmoid_f32(static_cast<float>(
+                    static_cast<double>(result) / static_cast<double>(divisor)));
+            }
+            store_float(c + row, result);
         }
     }
+}
+
+/* Narrow-K GEMV: several output rows share one warp so small reductions keep
+ * all lanes busy (Width lanes cooperatively reduce one row). */
+template <typename T, int Width>
+__global__ void gemm_quant_gemv_narrow_kernel(const T* __restrict__ a,
+                                              WeightDesc weight,
+                                              T* __restrict__ c,
+                                              const T* __restrict__ bias,
+                                              int has_bias, uint64_t n,
+                                              uint64_t k, float alpha,
+                                              float beta, int use_shared,
+                                              int epilogue, float divisor) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __shared__ float int4_lut[16];
+    float* shared_x = reinterpret_cast<float*>(smem_raw);
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    if (tid < 16u) {
+        int4_lut[tid] =
+            static_cast<float>((static_cast<int>(tid) ^ 8) - 8);
+    }
+    if (use_shared != 0) {
+        for (uint64_t col = tid; col < k; col += blockDim.x) {
+            shared_x[col + ((col >> 5) << 2)] = to_float(a[col]);
+        }
+    }
+    __syncthreads();
+    constexpr unsigned kRowsPerWarp = 32u / Width;
+    const unsigned sub_row = lane / Width;
+    const unsigned lane_in_row = lane % Width;
+    const uint64_t row_base =
+        (static_cast<uint64_t>(blockIdx.x) * kGemvWarps + warp) *
+            kRowsPerWarp +
+        sub_row;
+    const bool valid = row_base < n;
+    const uint64_t row = valid ? row_base : 0;
+    const bool x_aligned = (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+    float sum = 0.0f;
+    if (weight.kind == KESTREL_QUANT_BLOCK_SCALED) {
+        const uint64_t groups = k >> 5;
+        const uint8_t* row_bytes = weight.qdata + row * (k >> 1);
+        const uint16_t* row_scales = weight.scales + row * groups;
+        const bool w_aligned =
+            (reinterpret_cast<uintptr_t>(row_bytes) & 15u) == 0;
+        for (uint64_t group = lane_in_row; group < groups; group += Width) {
+            const uint4 packed =
+                load_uint4_safe(row_bytes + (group << 4), w_aligned);
+            const float scale = f16_bits_to_f32(row_scales[group]);
+            const uint64_t col = group << 5;
+            float xs[32];
+            if (use_shared != 0) {
+                const uint64_t sidx = col + ((col >> 5) << 2);
+                load_x16_values(shared_x + sidx, true, xs);
+                load_x16_values(shared_x + sidx + 16, true, xs + 16);
+            } else {
+                load_x16_values(a + col, x_aligned, xs);
+                load_x16_values(a + col + 16, x_aligned, xs + 16);
+            }
+            sum += dot_int4_group32_lut(packed, xs, int4_lut) * scale;
+        }
+    } else if (weight.kind == KESTREL_QUANT_PER_CHANNEL) {
+        const int8_t* row_data =
+            reinterpret_cast<const int8_t*>(weight.qdata) + row * k;
+        const bool w_aligned =
+            (reinterpret_cast<uintptr_t>(row_data) & 15u) == 0;
+        const uint64_t chunks = k >> 4;
+        for (uint64_t chunk = lane_in_row; chunk < chunks; chunk += Width) {
+            const uint64_t col = chunk << 4;
+            float wf[16];
+            float xf[16];
+            unpack_int8_16(row_data + col, w_aligned, wf);
+            if (use_shared != 0) {
+                load_x16_values(shared_x + col + ((col >> 5) << 2), true, xf);
+            } else {
+                load_x16_values(a + col, x_aligned, xf);
+            }
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                sum = fmaf(wf[i], xf[i], sum);
+            }
+        }
+        if (k > 0) {
+            sum *= f16_bits_to_f32(weight.scales[row]);
+        }
+    }
+#pragma unroll
+    for (int offset = Width / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset, Width);
+    }
+    if (valid && lane_in_row == 0) {
+        double value = static_cast<double>(alpha) * static_cast<double>(sum);
+        if (beta != 0.0f) {
+            value += static_cast<double>(beta) *
+                     static_cast<double>(to_float(c[row]));
+        }
+        if (has_bias != 0) {
+            value += static_cast<double>(to_float(bias[row]));
+        }
+        float result = static_cast<float>(value);
+        if (epilogue == 1) {
+            result = silu_f32(static_cast<float>(
+                static_cast<double>(result) / static_cast<double>(divisor)));
+        } else if (epilogue == 2) {
+            result = sigmoid_f32(result);
+        } else if (epilogue == 3) {
+            result = 2.0f * sigmoid_f32(static_cast<float>(
+                static_cast<double>(result) / static_cast<double>(divisor)));
+        }
+        store_float(c + row, result);
+    }
+}
+
+__device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
+    const __half2 v = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ uint32_t load_shared_f16x2(const __half* ptr) {
+    return *reinterpret_cast<const uint32_t*>(ptr);
+}
+
+__device__ __forceinline__ void mma_f16_m16n8k16(
+    float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+/* FP16 Tensor Core prefill GEMM for canonical W4 group-32 weights.
+ * Block tile 64x64, K stage 32; eight warps each own 16 rows x 32 cols.
+ * Weights (int4 * f16 group scale) and activations (compiled from BF16)
+ * are held in FP16 for better mantissa precision than BF16. */
+__global__ void gemm_quant_w4_mma_kernel(const __nv_bfloat16* __restrict__ a,
+                                         WeightDesc weight,
+                                         __nv_bfloat16* __restrict__ c,
+                                         uint64_t m, uint64_t n, uint64_t k) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 32;
+    constexpr int BStride = 40;
+    __shared__ __align__(16) __half s_a[BM][BStride];
+    __shared__ __align__(16) __half s_w[BN][BStride];
+    __shared__ float int4_lut[16];
+    const unsigned tid = threadIdx.x;
+    if (tid < 16u) {
+        int4_lut[tid] =
+            static_cast<float>((static_cast<int>(tid) ^ 8) - 8);
+    }
+    __syncthreads();
+    const uint64_t m0 = static_cast<uint64_t>(blockIdx.y) * BM;
+    const uint64_t n0 = static_cast<uint64_t>(blockIdx.x) * BN;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned group = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp_m = warp >> 1;
+    const unsigned warp_n = warp & 1u;
+    const uint64_t groups = k >> 5;
+    const uint64_t row_bytes = k >> 1;
+    const bool w_aligned =
+        (reinterpret_cast<uintptr_t>(weight.qdata) & 15u) == 0;
+    const bool a_aligned =
+        (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+    float acc[8][4] = {};
+    for (uint64_t k0 = 0; k0 < k; k0 += BK) {
+        if (tid < BN) {
+            const uint64_t wrow = tid;
+            const uint64_t nrow = n0 + wrow;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&s_w[wrow][0]);
+            if (nrow < n) {
+                const uint8_t* src =
+                    weight.qdata + nrow * row_bytes + (k0 >> 1);
+                const uint4 packed = load_uint4_safe(src, w_aligned);
+                const uint32_t words[4] = {packed.x, packed.y, packed.z,
+                                           packed.w};
+                const float scale = f16_bits_to_f32(
+                    weight.scales[nrow * groups + (k0 >> 5)]);
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    const uint32_t byte =
+                        (words[p >> 2] >> ((p & 3) * 8)) & 0xFFu;
+                    const float lo = int4_lut[byte & 0x0Fu] * scale;
+                    const float hi = int4_lut[byte >> 4] * scale;
+                    dst[p] = pack_f16x2(lo, hi);
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    dst[p] = 0u;
+                }
+            }
+        } else if (tid < BN + (BM * BK) / 16) {
+            const unsigned idx = tid - BN;
+            const unsigned row_local = idx >> 1;
+            const unsigned half = idx & 1u;
+            const uint64_t row = m0 + row_local;
+            uint4* dst = reinterpret_cast<uint4*>(
+                &s_a[row_local][half * 16]);
+            if (row < m) {
+                const __nv_bfloat16* src =
+                    a + row * k + k0 + half * 16;
+                alignas(16) __nv_bfloat16 tmp[16];
+                if (a_aligned) {
+                    const uint4* v = reinterpret_cast<const uint4*>(src);
+                    uint4 first = v[0];
+                    uint4 second = v[1];
+                    memcpy(tmp, &first, 16);
+                    memcpy(tmp + 8, &second, 16);
+                } else {
+                    memcpy(tmp, src, sizeof(tmp));
+                }
+                uint32_t* out = reinterpret_cast<uint32_t*>(dst);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const __nv_bfloat16* pair = tmp + j * 2;
+                    out[j] = pack_f16x2(__bfloat162float(pair[0]),
+                                        __bfloat162float(pair[1]));
+                }
+            } else {
+                dst[0] = make_uint4(0, 0, 0, 0);
+                dst[1] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ksub = 0; ksub < BK; ksub += 16) {
+            const unsigned ar0 = warp_m * 16 + group;
+            const unsigned ar1 = ar0 + 8;
+            const unsigned ac0 = ksub + 2 * pair;
+            const unsigned ac1 = ac0 + 8;
+            const uint32_t a0 = load_shared_f16x2(&s_a[ar0][ac0]);
+            const uint32_t a1 = load_shared_f16x2(&s_a[ar1][ac0]);
+            const uint32_t a2 = load_shared_f16x2(&s_a[ar0][ac1]);
+            const uint32_t a3 = load_shared_f16x2(&s_a[ar1][ac1]);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const unsigned wr = warp_n * 64 + nt * 8 + group;
+                const uint32_t b0 =
+                    load_shared_f16x2(&s_w[wr][ksub + 2 * pair]);
+                const uint32_t b1 =
+                    load_shared_f16x2(&s_w[wr][ksub + 2 * pair + 8]);
+                mma_f16_m16n8k16(acc[nt], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t row0 = m0 + warp_m * 16 + group;
+    const uint64_t row1 = row0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const uint64_t col0 =
+            n0 + warp_n * 64 + nt * 8 + 2 * pair;
+        const uint64_t col1 = col0 + 1;
+        if (row0 < m) {
+            if (col0 < n) {
+                c[row0 * n + col0] = __float2bfloat16_rn(acc[nt][0]);
+            }
+            if (col1 < n) {
+                c[row0 * n + col1] = __float2bfloat16_rn(acc[nt][1]);
+            }
+        }
+        if (row1 < m) {
+            if (col0 < n) {
+                c[row1 * n + col0] = __float2bfloat16_rn(acc[nt][2]);
+            }
+            if (col1 < n) {
+                c[row1 * n + col1] = __float2bfloat16_rn(acc[nt][3]);
+            }
+        }
+    }
+#endif
 }
 
 /* Register-blocked quantized GEMM: canonical W4/W8 weight tiles are decoded
@@ -493,7 +814,9 @@ KestrelStatus launch_gemm_quantized_typed(const WeightDesc& weight,
                                          uint64_t k,
                                          float alpha,
                                          float beta,
-                                         cudaStream_t stream) {
+                                         cudaStream_t stream,
+                                         int epilogue = 0,
+                                         float divisor = 1.0f) {
     if (m == 1) {
         const bool grouped = weight.kind == KESTREL_QUANT_NVFP4 && sizeof(T) == 2 &&
             (reinterpret_cast<uintptr_t>(a) % (4 * sizeof(T))) == 0 &&
@@ -504,18 +827,70 @@ KestrelStatus launch_gemm_quantized_typed(const WeightDesc& weight,
         if (grouped) {
             gemm_quant_gemv_kernel<T, true><<<blocks, kGemvThreads, 0, stream>>>(
                 static_cast<const T*>(a), weight, static_cast<T*>(c),
-                static_cast<const T*>(bias), has_bias, n, k, alpha, beta, 0);
+                static_cast<const T*>(bias), has_bias, n, k, alpha, beta, 0,
+                epilogue, divisor);
             return check_kernel_launch();
         }
-        const int use_shared = k <= kMaxSharedCols ? 1 : 0;
+        const int use_shared = 0;
         const size_t shared_bytes =
-            use_shared != 0 ? static_cast<size_t>(k) * sizeof(float) : 0;
+            use_shared != 0
+                ? static_cast<size_t>(k + ((k >> 5) << 2) + 4) * sizeof(float)
+                : 0;
+        const bool narrow_kind =
+            (weight.kind == KESTREL_QUANT_BLOCK_SCALED && k % 32 == 0) ||
+            (weight.kind == KESTREL_QUANT_PER_CHANNEL && k % 16 == 0);
+        const uint64_t items =
+            weight.kind == KESTREL_QUANT_BLOCK_SCALED
+                ? k >> 5
+                : (weight.kind == KESTREL_QUANT_PER_CHANNEL ? k >> 4 : 0);
+        if (narrow_kind && items > 0 && items <= 16) {
+            const int width = items <= 8 ? 8 : 16;
+            const uint64_t rows_per_warp = 32 / static_cast<unsigned>(width);
+            const uint64_t narrow = (n + kGemvWarps * rows_per_warp - 1) /
+                                    (kGemvWarps * rows_per_warp);
+            const unsigned narrow_blocks = static_cast<unsigned>(
+                narrow > 65535u ? 65535u : narrow);
+            if (width == 8) {
+                gemm_quant_gemv_narrow_kernel<T, 8>
+                    <<<narrow_blocks, kGemvThreads, shared_bytes, stream>>>(
+                        static_cast<const T*>(a), weight,
+                        static_cast<T*>(c), static_cast<const T*>(bias),
+                        has_bias, n, k, alpha, beta, use_shared, epilogue,
+                        divisor);
+            } else {
+                gemm_quant_gemv_narrow_kernel<T, 16>
+                    <<<narrow_blocks, kGemvThreads, shared_bytes, stream>>>(
+                        static_cast<const T*>(a), weight,
+                        static_cast<T*>(c), static_cast<const T*>(bias),
+                        has_bias, n, k, alpha, beta, use_shared, epilogue,
+                        divisor);
+            }
+            return check_kernel_launch();
+        }
         gemm_quant_gemv_kernel<T><<<blocks, kGemvThreads, shared_bytes,
                                      stream>>>(
             static_cast<const T*>(a), weight, static_cast<T*>(c),
             static_cast<const T*>(bias), has_bias, n, k, alpha, beta,
-            use_shared);
+            use_shared, epilogue, divisor);
         return check_kernel_launch();
+    }
+    if (epilogue != 0) {
+        return KESTREL_ERR_UNSUPPORTED;
+    }
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (m >= 64 && n >= 128 &&
+            weight.kind == KESTREL_QUANT_BLOCK_SCALED &&
+            (k % 32) == 0 && alpha == 1.0f && beta == 0.0f &&
+            has_bias == 0 && (m + 63) / 64 <= 65535u &&
+            (reinterpret_cast<uintptr_t>(a) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(weight.qdata) & 15u) == 0) {
+            const dim3 grid(static_cast<unsigned>((n + 127) / 128),
+                            static_cast<unsigned>((m + 63) / 64));
+            gemm_quant_w4_mma_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a), weight,
+                static_cast<__nv_bfloat16*>(c), m, n, k);
+            return check_kernel_launch();
+        }
     }
     switch (choose_gemm_quant_tile(m, n, k)) {
         case kGemmTile16x64:
@@ -560,6 +935,31 @@ __global__ void embedding_lookup_quant_kernel(
 }
 
 }  // namespace
+
+KestrelStatus launch_gemm_quantized_gemv_post(
+    const WeightDesc& weight, const void* a, void* c, uint32_t dtype,
+    uint64_t n, uint64_t k, int epilogue, float divisor,
+    cudaStream_t stream) {
+    if (n == 0) {
+        return KESTREL_OK;
+    }
+    switch (dtype) {
+        case KESTREL_DTYPE_F32:
+            return launch_gemm_quantized_typed<float>(
+                weight, a, c, nullptr, 0, 1, n, k, 1.0f, 0.0f, stream,
+                epilogue, divisor);
+        case KESTREL_DTYPE_F16:
+            return launch_gemm_quantized_typed<__half>(
+                weight, a, c, nullptr, 0, 1, n, k, 1.0f, 0.0f, stream,
+                epilogue, divisor);
+        case KESTREL_DTYPE_BF16:
+            return launch_gemm_quantized_typed<__nv_bfloat16>(
+                weight, a, c, nullptr, 0, 1, n, k, 1.0f, 0.0f, stream,
+                epilogue, divisor);
+        default:
+            return KESTREL_ERR_UNSUPPORTED;
+    }
+}
 
 KestrelStatus launch_gemm_quantized(const WeightDesc& weight,
                                    const void* a,

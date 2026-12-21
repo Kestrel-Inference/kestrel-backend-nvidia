@@ -179,9 +179,10 @@ KestrelStatus api_gdn_core(KestrelContext* context,
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         const bool capturing = is_stream_capturing(stream);
+        const bool skip_metadata = capturing || tokens <= 1;
         std::vector<uint32_t> slot_values;
         std::vector<uint32_t> lens_values;
-        if (!capturing) {
+        if (!skip_metadata) {
             slot_values.resize(static_cast<size_t>(num_seqs));
             lens_values.resize(static_cast<size_t>(num_seqs));
             status = download_async(stream, slot_values.data(), seq_slots.data,
@@ -269,10 +270,10 @@ KestrelStatus api_gdn_core(KestrelContext* context,
             return status;
         }
         const uint32_t* seq_slots_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(seq_slots.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(seq_slots.data)
                       : slot_values.data();
         const uint32_t* query_lens_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
                       : lens_values.data();
         return launch_gdn_core(
             qkv.data, z.data, b.data, a.data, conv_weight.data,
@@ -280,7 +281,7 @@ KestrelStatus api_gdn_core(KestrelContext* context,
             reinterpret_cast<const float*>(a_log.data), norm_weight.data,
             out.data, conv_state.data,
             reinterpret_cast<float*>(ssm_state.data), seq_slots_arg,
-            query_lens_arg, capturing ? 1 : 0, qkv.dtype, tokens, num_slots,
+            query_lens_arg, skip_metadata ? 1 : 0, qkv.dtype, tokens, num_slots,
             k_heads, v_heads, k_dim, v_dim, kernel, num_seqs, args->rms_eps,
             args->l2norm_eps, sigmoid_gate ? 1 : 0,
             static_cast<float*>(workspace),

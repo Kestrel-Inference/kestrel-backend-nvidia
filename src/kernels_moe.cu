@@ -1,6 +1,7 @@
 #include "kernels.h"
 
 #include "kernels_common.cuh"
+#include "nvfp4_mma.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -92,6 +93,57 @@ KestrelStatus validate_moe_pool_desc(const ExpertPoolKernelDesc& pool) {
     return KESTREL_ERR_INTERNAL;
 }
 
+/* Loads one NVFP4 scale group (16 weights) of `row` and its E4M3 scale.
+ * The returned values are unscaled; multiply by `scale` and the tensor-wide
+ * `weight.global_scale` in the caller. */
+__device__ __forceinline__ void load_nvfp4_group16(const WeightDesc& weight,
+                                                   uint64_t row,
+                                                   uint64_t group,
+                                                   uint64_t cols,
+                                                   float q[16],
+                                                   float& scale) {
+    const uint8_t* codes =
+        weight.qdata + row * (cols >> 1) + group * 8;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    memcpy(&lo, codes, sizeof(lo));
+    memcpy(&hi, codes + 4, sizeof(hi));
+    native_e2m1_quad(lo & 0xFFFFu, q);
+    native_e2m1_quad(lo >> 16, q + 4);
+    native_e2m1_quad(hi & 0xFFFFu, q + 8);
+    native_e2m1_quad(hi >> 16, q + 12);
+    const uint8_t* scales =
+        reinterpret_cast<const uint8_t*>(weight.scales) +
+        row * (cols >> 4) + group;
+    scale = native_decode_e4m3(*scales);
+}
+
+__device__ __forceinline__ void init_e2m1_lut(float* lut, unsigned tid) {
+    if (tid < 16u) {
+        const unsigned mag_idx = tid & 7u;
+        float mag = 0.0f;
+        if (mag_idx == 1u) mag = 0.5f;
+        else if (mag_idx == 2u) mag = 1.0f;
+        else if (mag_idx == 3u) mag = 1.5f;
+        else if (mag_idx == 4u) mag = 2.0f;
+        else if (mag_idx == 5u) mag = 3.0f;
+        else if (mag_idx == 6u) mag = 4.0f;
+        else if (mag_idx == 7u) mag = 6.0f;
+        lut[tid] = (tid & 8u) != 0 ? -mag : mag;
+    }
+}
+
+__device__ __forceinline__ void e2m1_quad_dot_lut(uint32_t quad,
+                                                  const float* lut,
+                                                  const float* xs,
+                                                  float scale,
+                                                  float acc[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i] = fmaf(lut[(quad >> (i * 4)) & 0x0Fu] * scale, xs[i], acc[i]);
+    }
+}
+
 /* Cooperative warp dot for a pair of rows (gate and up) over the same
  * activation vector, loading the activation bytes once per group/chunk. */
 template <typename T>
@@ -102,6 +154,7 @@ __device__ __forceinline__ void warp_dot_gate_up(
     uint64_t cols,
     const T* __restrict__ x,
     unsigned lane,
+    const float* e2m1_lut,
     float* out_gate,
     float* out_up) {
     float gate = 0.0f;
@@ -169,6 +222,48 @@ __device__ __forceinline__ void warp_dot_gate_up(
         *out_gate = gate;
         *out_up = up;
         return;
+    } else if (weight.kind == KESTREL_QUANT_NVFP4) {
+        const uint64_t groups = cols >> 4;
+        const bool x_aligned =
+            (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+        const uint64_t row_bytes = cols >> 1;
+        const uint8_t* gate_codes = weight.qdata + gate_row * row_bytes;
+        const uint8_t* up_codes = weight.qdata + up_row * row_bytes;
+        const auto* scale_bytes =
+            reinterpret_cast<const uint8_t*>(weight.scales);
+        const uint8_t* gate_scales = scale_bytes + gate_row * groups;
+        const uint8_t* up_scales = scale_bytes + up_row * groups;
+        const float global_scale = weight.global_scale;
+        float parts_gate[4] = {};
+        float parts_up[4] = {};
+        for (uint64_t group = lane; group < groups; group += 32) {
+            uint32_t glo = 0;
+            uint32_t ghi = 0;
+            uint32_t ulo = 0;
+            uint32_t uhi = 0;
+            memcpy(&glo, gate_codes + (group << 3), sizeof(glo));
+            memcpy(&ghi, gate_codes + (group << 3) + 4, sizeof(ghi));
+            memcpy(&ulo, up_codes + (group << 3), sizeof(ulo));
+            memcpy(&uhi, up_codes + (group << 3) + 4, sizeof(uhi));
+            const float gs =
+                native_decode_e4m3(gate_scales[group]) * global_scale;
+            const float us =
+                native_decode_e4m3(up_scales[group]) * global_scale;
+            float xs[16];
+            load_x16_values(x + (group << 4), x_aligned, xs);
+            e2m1_quad_dot_lut(glo & 0xFFFFu, e2m1_lut, xs, gs, parts_gate);
+            e2m1_quad_dot_lut(glo >> 16, e2m1_lut, xs + 4, gs, parts_gate);
+            e2m1_quad_dot_lut(ghi & 0xFFFFu, e2m1_lut, xs + 8, gs, parts_gate);
+            e2m1_quad_dot_lut(ghi >> 16, e2m1_lut, xs + 12, gs, parts_gate);
+            e2m1_quad_dot_lut(ulo & 0xFFFFu, e2m1_lut, xs, us, parts_up);
+            e2m1_quad_dot_lut(ulo >> 16, e2m1_lut, xs + 4, us, parts_up);
+            e2m1_quad_dot_lut(uhi & 0xFFFFu, e2m1_lut, xs + 8, us, parts_up);
+            e2m1_quad_dot_lut(uhi >> 16, e2m1_lut, xs + 12, us, parts_up);
+        }
+        gate = (parts_gate[0] + parts_gate[2]) +
+               (parts_gate[1] + parts_gate[3]);
+        up = (parts_up[0] + parts_up[2]) +
+               (parts_up[1] + parts_up[3]);
     } else if (native_device_is_weight_codec(weight.kind)) {
         for (uint64_t col = lane; col < cols; col += 32) {
             const float xv = to_float(x[col]);
@@ -257,6 +352,28 @@ __device__ __forceinline__ float halfwarp_dot_weight_row(
                        sum);
         }
         return half_warp_reduce_sum(sum) * scale;
+    }
+    if (weight.kind == KESTREL_QUANT_NVFP4) {
+        const uint64_t groups = cols >> 4;
+        const bool x_aligned =
+            (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+        float parts[4] = {};
+        for (uint64_t group = sub_lane; group < groups; group += 16) {
+            float q[16];
+            float scale = 0.0f;
+            load_nvfp4_group16(weight, row, group, cols, q, scale);
+            float xs[16];
+            load_x16_values(x + (group << 4), x_aligned, xs);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                parts[i & 3] = fmaf(
+                    (q[i] * scale) * weight.global_scale, xs[i],
+                    parts[i & 3]);
+            }
+        }
+        const float sum =
+            (parts[0] + parts[2]) + (parts[1] + parts[3]);
+        return half_warp_reduce_sum(sum);
     }
     if (native_device_is_weight_codec(weight.kind)) {
         float sum = 0.0f;
@@ -734,24 +851,26 @@ __global__ void moe_route_quant_select_kernel(float* __restrict__ probs,
             local_max = fmaxf(
                 local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
         }
-        const double max_logit = static_cast<double>(local_max);
-        double local_sum = 0.0;
+        float local_sum = 0.0f;
         for (uint64_t expert = lane; expert < experts; expert += 32) {
-            local_sum += exp(static_cast<double>(row_probs[expert]) -
-                             max_logit);
+            const float value = expf(row_probs[expert] - local_max);
+            row_probs[expert] = value;
+            local_sum += value;
         }
-        double sum_exp = warp_all_reduce_sum_f64(local_sum);
+        float sum_exp = local_sum;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, offset);
+        }
         for (uint64_t expert = lane; expert < experts; expert += 32) {
-            const double value = exp(static_cast<double>(row_probs[expert]) -
-                                     max_logit);
-            row_probs[expert] = static_cast<float>(value / sum_exp);
+            row_probs[expert] /= sum_exp;
         }
         __syncwarp();
         uint32_t* row_idx = selected_idx + token * top_k;
         float* row_sel_prob = selected_prob + token * top_k;
         for (uint64_t rank = 0; rank < top_k; ++rank) {
             float best_score = -INFINITY;
-            int64_t best_id = -1;
+            int best_id = -1;
             for (uint64_t expert = lane; expert < experts; expert += 32) {
                 const float score = row_probs[expert];
                 if (score == -INFINITY) {
@@ -761,7 +880,7 @@ __global__ void moe_route_quant_select_kernel(float* __restrict__ probs,
                     (score == best_score &&
                      static_cast<uint64_t>(best_id) > expert)) {
                     best_score = score;
-                    best_id = static_cast<int64_t>(expert);
+                    best_id = static_cast<int>(expert);
                 }
             }
 #pragma unroll
@@ -769,17 +888,12 @@ __global__ void moe_route_quant_select_kernel(float* __restrict__ probs,
                 const float other_score =
                     __shfl_xor_sync(0xFFFFFFFFu, best_score, offset);
                 const int other_id =
-                    __shfl_xor_sync(0xFFFFFFFFu, static_cast<int>(best_id),
-                                    offset);
-                const bool other_valid = other_id >= 0;
-                const bool local_valid = best_id >= 0;
-                if (other_valid &&
-                    (!local_valid || other_score > best_score ||
-                     (other_score == best_score &&
-                      static_cast<uint64_t>(other_id) <
-                          static_cast<uint64_t>(best_id)))) {
+                    __shfl_xor_sync(0xFFFFFFFFu, best_id, offset);
+                if (other_id >= 0 &&
+                    (best_id < 0 || other_score > best_score ||
+                     (other_score == best_score && other_id < best_id))) {
                     best_score = other_score;
-                    best_id = static_cast<int64_t>(other_id);
+                    best_id = other_id;
                 }
             }
             if (best_id < 0) {
@@ -793,13 +907,12 @@ __global__ void moe_route_quant_select_kernel(float* __restrict__ probs,
             __syncwarp();
         }
         if (norm_topk != 0 && lane == 0) {
-            double sum = 0.0;
+            float sum = 0.0f;
             for (uint64_t rank = 0; rank < top_k; ++rank) {
-                sum += static_cast<double>(row_sel_prob[rank]);
+                sum += row_sel_prob[rank];
             }
             for (uint64_t rank = 0; rank < top_k; ++rank) {
-                row_sel_prob[rank] = static_cast<float>(
-                    static_cast<double>(row_sel_prob[rank]) / sum);
+                row_sel_prob[rank] /= sum;
             }
         }
     }
@@ -956,6 +1069,9 @@ __global__ void moe_experts_quant_gate_up_kernel(
     if (rows_per_token == 0) {
         return;
     }
+    __shared__ float e2m1_lut[16];
+    init_e2m1_lut(e2m1_lut, threadIdx.x);
+    __syncthreads();
     const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
     const uint64_t total = tokens * rows_per_token;
     for (uint64_t work =
@@ -984,7 +1100,7 @@ __global__ void moe_experts_quant_gate_up_kernel(
         float gate = 0.0f;
         float up = 0.0f;
         warp_dot_gate_up(desc, row_index, stride + row_index, hidden_size, x,
-                         lane, &gate, &up);
+                         lane, e2m1_lut, &gate, &up);
         if (lane == 0) {
             mid[(token * slots + slot) * max_intermediate + row_index] =
                 silu_f32(gate) * up;
@@ -1260,6 +1376,45 @@ __device__ __forceinline__ void warp_dot_gate_up_multi(
                 }
             }
         }
+    } else if (weight.kind == KESTREL_QUANT_NVFP4) {
+        const uint64_t groups = cols >> 4;
+        for (uint64_t group = lane; group < groups; group += 32) {
+            float gq[16];
+            float uq[16];
+            float gs = 0.0f;
+            float us = 0.0f;
+            load_nvfp4_group16(weight, gate_row, group, cols, gq, gs);
+            load_nvfp4_group16(weight, up_row, group, cols, uq, us);
+            float gate_group[TILE];
+            float up_group[TILE];
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                gate_group[t] = 0.0f;
+                up_group[t] = 0.0f;
+            }
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                if (t < tile_count) {
+                    float xs[16];
+                    load_x16_values(x_ptrs[t] + (group << 4), x_aligned[t],
+                                    xs);
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        gate_group[t] = fmaf(gq[i], xs[i], gate_group[t]);
+                        up_group[t] = fmaf(uq[i], xs[i], up_group[t]);
+                    }
+                }
+            }
+            const float gate_scale = gs * weight.global_scale;
+            const float up_scale = us * weight.global_scale;
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                if (t < tile_count) {
+                    gate[t] += gate_group[t] * gate_scale;
+                    up[t] += up_group[t] * up_scale;
+                }
+            }
+        }
     } else if (native_device_is_weight_codec(weight.kind)) {
         for (uint64_t col = lane; col < cols; col += 32) {
             const float gate_value =
@@ -1390,6 +1545,37 @@ __device__ __forceinline__ void halfwarp_dot_weight_row_multi(
             for (int t = 0; t < TILE; ++t) {
                 if (t < tile_count) {
                     sum[t] = fmaf(wv, to_float(x_ptrs[t][col]), sum[t]);
+                }
+            }
+        }
+    } else if (weight.kind == KESTREL_QUANT_NVFP4) {
+        const uint64_t groups = cols >> 4;
+        for (uint64_t group = sub_lane; group < groups; group += 16) {
+            float q[16];
+            float scale = 0.0f;
+            load_nvfp4_group16(weight, row, group, cols, q, scale);
+            float group_sum[TILE];
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                group_sum[t] = 0.0f;
+            }
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                if (t < tile_count) {
+                    float xs[16];
+                    load_x16_values(x_ptrs[t] + (group << 4), x_aligned[t],
+                                    xs);
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        group_sum[t] = fmaf(q[i], xs[i], group_sum[t]);
+                    }
+                }
+            }
+            const float weighted = scale * weight.global_scale;
+#pragma unroll
+            for (int t = 0; t < TILE; ++t) {
+                if (t < tile_count) {
+                    sum[t] += group_sum[t] * weighted;
                 }
             }
         }
@@ -1734,9 +1920,11 @@ __global__ void moe_experts_quant_kernel(
         token_acc[d] = 0.0f;
     }
     __shared__ float shared_gate_scale;
+    __shared__ float e2m1_lut[16];
     if (tid == 0) {
         shared_gate_scale = 1.0f;
     }
+    init_e2m1_lut(e2m1_lut, tid);
     __syncthreads();
     for (uint64_t sel = 0; sel < top_k; ++sel) {
         const size_t sel_offset = static_cast<size_t>(token * top_k + sel);
@@ -1747,7 +1935,7 @@ __global__ void moe_experts_quant_kernel(
             float gate = 0.0f;
             float up = 0.0f;
             warp_dot_gate_up(gate_up, i, intermediate + i, hidden_size, x,
-                             lane, &gate, &up);
+                             lane, e2m1_lut, &gate, &up);
             if (lane == 0) {
                 token_mid[i] = silu_f32(gate) * up;
             }
@@ -1772,7 +1960,7 @@ __global__ void moe_experts_quant_kernel(
             float gate = 0.0f;
             float up = 0.0f;
             warp_dot_gate_up(shared_gate_up, i, shared_intermediate + i,
-                             hidden_size, x, lane, &gate, &up);
+                             hidden_size, x, lane, e2m1_lut, &gate, &up);
             if (lane == 0) {
                 token_mid[i] = silu_f32(gate) * up;
             }
@@ -1892,6 +2080,9 @@ __global__ void moe_cached_gate_up_kernel(
     if (rows_per_token == 0) {
         return;
     }
+    __shared__ float e2m1_lut[16];
+    init_e2m1_lut(e2m1_lut, threadIdx.x);
+    __syncthreads();
     const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
     const uint64_t total = tokens * rows_per_token;
     for (uint64_t work =
@@ -1924,7 +2115,7 @@ __global__ void moe_cached_gate_up_kernel(
         float gate = 0.0f;
         float up = 0.0f;
         warp_dot_gate_up(desc, row_index, stride + row_index, hidden_size, x,
-                         lane, &gate, &up);
+                         lane, e2m1_lut, &gate, &up);
         if (lane == 0) {
             mid[(token * slots + slot) * max_intermediate + row_index] =
                 silu_f32(gate) * up;
@@ -2350,6 +2541,300 @@ __global__ void moe_cached_down_grouped_kernel(
     }
 }
 
+/* Routed-expert NVFP4 prefill kernels using BF16 MMA. Each block owns one
+ * expert and 16 output channels and iterates the expert's assignment list in
+ * tiles of 16 token rows. Weight fragments are unpacked with the same layout
+ * as nvfp4_mma so each fragment serves every token row in the tile. */
+constexpr int kMoeMmaTiles = 2;
+constexpr int kMoeMmaTokenRows = kMoeMmaTiles * 8;
+
+__device__ __forceinline__ uint2 pack_bf16x4(float a, float b, float c,
+                                             float d) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(a, b);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(c, d);
+    const __nv_bfloat162_raw l = lo;
+    const __nv_bfloat162_raw h = hi;
+    return make_uint2(
+        l.x | (static_cast<unsigned>(l.y) << 16),
+        h.x | (static_cast<unsigned>(h.y) << 16));
+}
+
+__device__ __forceinline__ void mma_bf16_m16n8k16(float d[4], uint2 low,
+                                                  uint2 high, uint2 x) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(low.x), "r"(high.x), "r"(low.y), "r"(high.y), "r"(x.x),
+          "r"(x.y));
+}
+
+__global__ void moe_cached_gate_up_grouped_nvfp4_mma(
+    const __nv_bfloat16* __restrict__ hidden,
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ expert_slots,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    float* __restrict__ mid,
+    uint64_t num_experts,
+    uint64_t top_k,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+#if __CUDA_ARCH__ >= 800
+    const uint64_t expert = blockIdx.x;
+    const uint64_t channel_base = static_cast<uint64_t>(blockIdx.y) * 16;
+    if (expert >= num_experts || slots == 0 || intermediate % 16 != 0) {
+        return;
+    }
+    const uint32_t slot = expert_slots[expert];
+    if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+        return;
+    }
+    const uint64_t begin = offsets[expert];
+    const uint64_t end = offsets[expert + 1];
+    if (end <= begin) {
+        return;
+    }
+    const uint64_t count = end - begin;
+    const WeightDesc weight = make_pool_weight_desc(pool, slot, true);
+    const auto* codes = reinterpret_cast<const uint2*>(weight.qdata);
+    const auto* scales = reinterpret_cast<const uint8_t*>(weight.scales);
+    const uint64_t k = hidden_size;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row_lane = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    const uint64_t row_gate = channel_base;
+    const uint64_t row_up = intermediate + channel_base;
+    __shared__ uint32_t tile_keys[kMoeMmaTokenRows];
+    __shared__ float scratch_g[kMoeMmaTiles][8][4][32];
+    __shared__ float scratch_u[kMoeMmaTiles][8][4][32];
+    for (uint64_t tile_base = 0; tile_base < count;
+         tile_base += kMoeMmaTokenRows) {
+        const uint64_t remaining = count - tile_base;
+        const int tile_count =
+            remaining < static_cast<uint64_t>(kMoeMmaTokenRows)
+                ? static_cast<int>(remaining)
+                : kMoeMmaTokenRows;
+        if (threadIdx.x < kMoeMmaTokenRows) {
+            tile_keys[threadIdx.x] =
+                static_cast<int>(threadIdx.x) < tile_count
+                    ? assignments[begin + tile_base + threadIdx.x]
+                    : 0u;
+        }
+        __syncthreads();
+        float dg[kMoeMmaTiles][4] = {};
+        float du[kMoeMmaTiles][4] = {};
+        for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
+            const uint64_t index_g = ((row_gate + row_lane) * k + col) >> 4;
+            const uint64_t index_u = ((row_up + row_lane) * k + col) >> 4;
+            const uint64_t half_k = k >> 1;
+            const uint2 q0g = codes[index_g];
+            const uint2 q1g = codes[index_g + half_k];
+            const uint2 q0u = codes[index_u];
+            const uint2 q1u = codes[index_u + half_k];
+            const float sg0 = native_decode_e4m3(scales[index_g]);
+            const float sg1 = native_decode_e4m3(scales[index_g + half_k]);
+            const float su0 = native_decode_e4m3(scales[index_u]);
+            const float su1 = native_decode_e4m3(scales[index_u + half_k]);
+            uint2 act[kMoeMmaTiles][4];
+#pragma unroll
+            for (int t = 0; t < kMoeMmaTiles; ++t) {
+                const unsigned pos =
+                    static_cast<unsigned>(t * 8) + row_lane;
+                const uint32_t key = tile_keys[pos];
+                const uint64_t token = static_cast<uint64_t>(key) / slots;
+                const auto* ptr = reinterpret_cast<const uint4*>(
+                    hidden + token * k + col);
+                const uint4 first = ptr[0];
+                const uint4 last = ptr[1];
+                act[t][0] = make_uint2(first.x, first.y);
+                act[t][1] = make_uint2(first.z, first.w);
+                act[t][2] = make_uint2(last.x, last.y);
+                act[t][3] = make_uint2(last.z, last.w);
+            }
+#pragma unroll
+            for (int slice = 0; slice < 4; ++slice) {
+                const unsigned shift = (slice & 1) * 16;
+                const uint32_t gx0 = slice < 2 ? q0g.x : q0g.y;
+                const uint32_t gx1 = slice < 2 ? q1g.x : q1g.y;
+                const uint32_t ux0 = slice < 2 ? q0u.x : q0u.y;
+                const uint32_t ux1 = slice < 2 ? q1u.x : q1u.y;
+                const uint2 low_g = nvfp4_fragment(gx0 >> shift, sg0);
+                const uint2 high_g = nvfp4_fragment(gx1 >> shift, sg1);
+                const uint2 low_u = nvfp4_fragment(ux0 >> shift, su0);
+                const uint2 high_u = nvfp4_fragment(ux1 >> shift, su1);
+#pragma unroll
+                for (int t = 0; t < kMoeMmaTiles; ++t) {
+                    mma_bf16_m16n8k16(dg[t], low_g, high_g, act[t][slice]);
+                    mma_bf16_m16n8k16(du[t], low_u, high_u, act[t][slice]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kMoeMmaTiles; ++t) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                scratch_g[t][warp][j][lane] = dg[t][j];
+                scratch_u[t][warp][j][lane] = du[t][j];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned fragment = warp; fragment < kMoeMmaTiles * 4;
+             fragment += 8) {
+            const unsigned t = fragment / 4;
+            const unsigned j = fragment % 4;
+            const unsigned pos = t * 8 + pair * 2 + (j & 1);
+            if (static_cast<int>(pos) < tile_count) {
+                const uint32_t key = tile_keys[pos];
+                const uint64_t channel =
+                    channel_base + row_lane + (j >= 2 ? 8 : 0);
+                float gate = 0.0f;
+                float up = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    gate += scratch_g[t][2 * i][j][lane] +
+                            scratch_g[t][2 * i + 1][j][lane];
+                    up += scratch_u[t][2 * i][j][lane] +
+                          scratch_u[t][2 * i + 1][j][lane];
+                }
+                gate *= weight.global_scale;
+                up *= weight.global_scale;
+                mid[static_cast<uint64_t>(key) * max_intermediate + channel] =
+                    silu_f32(gate) * up;
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+__global__ void moe_cached_down_grouped_nvfp4_mma(
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ expert_slots,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+#if __CUDA_ARCH__ >= 800
+    const uint64_t expert = blockIdx.x;
+    const uint64_t channel_base = static_cast<uint64_t>(blockIdx.y) * 16;
+    if (expert >= num_experts || slots == 0 || hidden_size % 16 != 0) {
+        return;
+    }
+    const uint32_t slot = expert_slots[expert];
+    if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+        return;
+    }
+    const uint64_t begin = offsets[expert];
+    const uint64_t end = offsets[expert + 1];
+    if (end <= begin) {
+        return;
+    }
+    const uint64_t count = end - begin;
+    const WeightDesc weight = make_pool_weight_desc(pool, slot, false);
+    const auto* codes = reinterpret_cast<const uint2*>(weight.qdata);
+    const auto* scales = reinterpret_cast<const uint8_t*>(weight.scales);
+    const uint64_t k = intermediate;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row_lane = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    __shared__ uint32_t tile_keys[kMoeMmaTokenRows];
+    __shared__ float scratch[kMoeMmaTiles][8][4][32];
+    for (uint64_t tile_base = 0; tile_base < count;
+         tile_base += kMoeMmaTokenRows) {
+        const uint64_t remaining = count - tile_base;
+        const int tile_count =
+            remaining < static_cast<uint64_t>(kMoeMmaTokenRows)
+                ? static_cast<int>(remaining)
+                : kMoeMmaTokenRows;
+        if (threadIdx.x < kMoeMmaTokenRows) {
+            tile_keys[threadIdx.x] =
+                static_cast<int>(threadIdx.x) < tile_count
+                    ? assignments[begin + tile_base + threadIdx.x]
+                    : 0u;
+        }
+        __syncthreads();
+        float d[kMoeMmaTiles][4] = {};
+        for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
+            const uint64_t index = ((channel_base + row_lane) * k + col) >> 4;
+            const uint64_t half_k = k >> 1;
+            const uint2 q0 = codes[index];
+            const uint2 q1 = codes[index + half_k];
+            const float s0 = native_decode_e4m3(scales[index]);
+            const float s1 = native_decode_e4m3(scales[index + half_k]);
+            uint2 act[kMoeMmaTiles][4];
+#pragma unroll
+            for (int t = 0; t < kMoeMmaTiles; ++t) {
+                const unsigned pos =
+                    static_cast<unsigned>(t * 8) + row_lane;
+                const uint32_t key = tile_keys[pos];
+                const auto* src = mid +
+                                  static_cast<uint64_t>(key) * max_intermediate +
+                                  col;
+                const float4 v0 = *reinterpret_cast<const float4*>(src);
+                const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+                const float4 v2 = *reinterpret_cast<const float4*>(src + 8);
+                const float4 v3 = *reinterpret_cast<const float4*>(src + 12);
+                act[t][0] = pack_bf16x4(v0.x, v0.y, v0.z, v0.w);
+                act[t][1] = pack_bf16x4(v1.x, v1.y, v1.z, v1.w);
+                act[t][2] = pack_bf16x4(v2.x, v2.y, v2.z, v2.w);
+                act[t][3] = pack_bf16x4(v3.x, v3.y, v3.z, v3.w);
+            }
+#pragma unroll
+            for (int slice = 0; slice < 4; ++slice) {
+                const unsigned shift = (slice & 1) * 16;
+                const uint32_t x0 = slice < 2 ? q0.x : q0.y;
+                const uint32_t x1 = slice < 2 ? q1.x : q1.y;
+                const uint2 low = nvfp4_fragment(x0 >> shift, s0);
+                const uint2 high = nvfp4_fragment(x1 >> shift, s1);
+#pragma unroll
+                for (int t = 0; t < kMoeMmaTiles; ++t) {
+                    mma_bf16_m16n8k16(d[t], low, high, act[t][slice]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kMoeMmaTiles; ++t) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                scratch[t][warp][j][lane] = d[t][j];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned fragment = warp; fragment < kMoeMmaTiles * 4;
+             fragment += 8) {
+            const unsigned t = fragment / 4;
+            const unsigned j = fragment % 4;
+            const unsigned pos = t * 8 + pair * 2 + (j & 1);
+            if (static_cast<int>(pos) < tile_count) {
+                const uint32_t key = tile_keys[pos];
+                const uint64_t channel =
+                    channel_base + row_lane + (j >= 2 ? 8 : 0);
+                float sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum += scratch[t][2 * i][j][lane] +
+                           scratch[t][2 * i + 1][j][lane];
+                }
+                partial[static_cast<uint64_t>(key) * hidden_size + channel] =
+                    sum * weight.global_scale;
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
 template <typename T>
 KestrelStatus launch_moe_cached_typed(
     const T* hidden,
@@ -2381,7 +2866,7 @@ KestrelStatus launch_moe_cached_typed(
         top_k * intermediate +
         (has_shared != 0 ? shared_intermediate : 0);
     const uint64_t groups = num_experts + (has_shared != 0 ? 1 : 0);
-    const bool grouped = group_meta != nullptr;
+    const bool grouped = group_meta != nullptr && tokens > 1;
     uint32_t* counts = nullptr;
     uint32_t* cursor = nullptr;
     uint32_t* offsets = nullptr;
@@ -2450,9 +2935,79 @@ KestrelStatus launch_moe_cached_typed(
                 has_shared != 0 && shared_intermediate > intermediate
                     ? shared_intermediate
                     : intermediate;
-            if (max_rows > 0) {
-                const uint64_t warps = kMoeQuantGroupWarps;
-                const uint64_t row_blocks = (max_rows + warps - 1) / warps;
+            const bool use_mma =
+                std::is_same_v<T, __nv_bfloat16> &&
+                pool.quant_kind == KESTREL_QUANT_NVFP4 &&
+                nvfp4_mma_build() && intermediate >= 512 &&
+                hidden_size >= 512 && intermediate % 64 == 0 &&
+                hidden_size % 64 == 0 && intermediate % 16 == 0 &&
+                hidden_size % 16 == 0 && num_experts <= 65535u &&
+                intermediate / 16 <= 65535u &&
+                hidden_size / 16 <= 65535u;
+            const uint64_t warps = kMoeQuantGroupWarps;
+            const uint64_t row_blocks = (max_rows + warps - 1) / warps;
+            const uint64_t row_pairs = (hidden_size + 1) / 2;
+            const uint64_t down_row_blocks = (row_pairs + warps - 1) / warps;
+            if (use_mma) {
+                const auto* hidden_bf16 =
+                    reinterpret_cast<const __nv_bfloat16*>(hidden_chunk);
+                const dim3 gate_grid(
+                    static_cast<unsigned>(num_experts),
+                    static_cast<unsigned>(intermediate / 16));
+                moe_cached_gate_up_grouped_nvfp4_mma
+                    <<<gate_grid, 256, 0, stream>>>(
+                        hidden_bf16, pool, expert_slots, assignments, offsets,
+                        mid, num_experts, top_k, slots, intermediate,
+                        hidden_size, max_intermediate);
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+                const dim3 down_grid(
+                    static_cast<unsigned>(num_experts),
+                    static_cast<unsigned>(hidden_size / 16));
+                moe_cached_down_grouped_nvfp4_mma
+                    <<<down_grid, 256, 0, stream>>>(
+                        pool, expert_slots, assignments, offsets, mid, partial,
+                        num_experts, slots, intermediate, hidden_size,
+                        max_intermediate);
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+                if (has_shared != 0) {
+                    const uint64_t shared_work = row_blocks;
+                    const unsigned shared_gate_blocks =
+                        shared_work > 65535u ? 65535u
+                                             : static_cast<unsigned>(shared_work);
+                    moe_cached_gate_up_grouped_kernel<T>
+                        <<<shared_gate_blocks, kMoeQuantGroupThreads, 0,
+                           stream>>>(
+                            hidden_chunk, pool, expert_slots, shared_gate_up,
+                            has_shared, assignments, offsets + num_experts, mid,
+                            0, top_k, intermediate, shared_intermediate,
+                            hidden_size, max_intermediate);
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                    const unsigned shared_down_blocks =
+                        down_row_blocks > 65535u
+                            ? 65535u
+                            : static_cast<unsigned>(down_row_blocks);
+                    moe_cached_down_grouped_kernel
+                        <<<shared_down_blocks, kMoeQuantGroupThreads, 0,
+                           stream>>>(
+                            pool, expert_slots, shared_down, has_shared,
+                            assignments, offsets + num_experts, mid, partial, 0,
+                            top_k, intermediate, shared_intermediate,
+                            hidden_size, max_intermediate);
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                }
+            } else if (max_rows > 0) {
                 const uint64_t total_work = groups * row_blocks;
                 const unsigned gate_blocks =
                     total_work > 65535u ? 65535u
@@ -2467,9 +3022,6 @@ KestrelStatus launch_moe_cached_typed(
                 if (status != KESTREL_OK) {
                     return status;
                 }
-                const uint64_t row_pairs = (hidden_size + 1) / 2;
-                const uint64_t down_row_blocks =
-                    (row_pairs + warps - 1) / warps;
                 const uint64_t down_work = groups * down_row_blocks;
                 const unsigned down_blocks =
                     down_work > 65535u ? 65535u

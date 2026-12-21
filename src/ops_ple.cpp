@@ -163,9 +163,10 @@ KestrelStatus api_ple_forward(KestrelContext* context,
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         const bool capturing = is_stream_capturing(stream);
+        const bool skip_metadata = capturing || tokens <= 1;
         std::vector<uint32_t> slot_values;
         std::vector<uint32_t> lens_values;
-        if (!capturing) {
+        if (!skip_metadata) {
             uint64_t ngram_count = 0;
             status = checked_mul_u64(tokens, ngram_heads, &ngram_count);
             if (status != KESTREL_OK) {
@@ -315,10 +316,10 @@ KestrelStatus api_ple_forward(KestrelContext* context,
             return status;
         }
         const uint32_t* seq_slots_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(seq_slots.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(seq_slots.data)
                       : slot_values.data();
         const uint32_t* query_lens_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
                       : lens_values.data();
         return launch_ple_forward(
             hyper.data, ngram_rows.data, weight_desc_from_ref(key_weight),
@@ -326,7 +327,7 @@ KestrelStatus api_ple_forward(KestrelContext* context,
             weight_desc_from_ref(table_weight), norm_key.data,
             norm_query.data, norm_conv.data, conv_weight.data, out.data,
             conv_state.data, seq_slots_arg, query_lens_arg,
-            capturing ? 1 : 0, hyper.dtype, tokens, num_slots, hc, hidden,
+            skip_metadata ? 1 : 0, hyper.dtype, tokens, num_slots, hc, hidden,
             ngram_heads, head_dim, kernel, dilation, num_seqs, args->eps,
             static_cast<float*>(workspace), static_cast<size_t>(total_floats),
             stream->cuda_stream);
@@ -467,9 +468,10 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         const bool capturing = is_stream_capturing(stream);
+        const bool skip_metadata = capturing || tokens <= 1;
         std::vector<uint32_t> slot_values;
         std::vector<uint32_t> lens_values;
-        if (!capturing) {
+        if (!skip_metadata) {
             slot_values.resize(static_cast<size_t>(num_seqs));
             lens_values.resize(static_cast<size_t>(num_seqs));
             status = download_async(stream, slot_values.data(), seq_slots.data,
@@ -593,17 +595,17 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
             return status;
         }
         const uint32_t* seq_slots_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(seq_slots.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(seq_slots.data)
                       : slot_values.data();
         const uint32_t* query_lens_arg =
-            capturing ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
+            skip_metadata ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
                       : lens_values.data();
         return launch_ple_forward_embedded(
             hyper.data, embeddings.data, weight_desc_from_ref(key_weight),
             weight_desc_from_ref(value_weight), norm_key.data,
             norm_query.data, norm_conv.data, conv_weight.data, out.data,
             conv_state.data, seq_slots_arg, query_lens_arg,
-            capturing ? 1 : 0, hyper.dtype, tokens, num_slots, hc, hidden,
+            skip_metadata ? 1 : 0, hyper.dtype, tokens, num_slots, hc, hidden,
             embed_dim, kernel, dilation, num_seqs, args->eps,
             static_cast<float*>(workspace), static_cast<size_t>(total_floats),
             stream->cuda_stream);

@@ -167,27 +167,49 @@ __device__ __forceinline__ void unpack_int8_16(const int8_t* __restrict__ ptr,
     }
 }
 
-/* Sum of 32 INT4-group elements (packed low nibble first) times xs. */
+/* Sum of 32 INT4-group elements (packed low nibble first) times xs. Four
+ * independent accumulators break the FMA dependency chain across the 32
+ * elements while preserving the same sum order across lanes. */
 __device__ __forceinline__ float dot_int4_group32(const uint4& packed,
                                                   const float xs[32]) {
     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-    float sum = 0.0f;
+    float sums[4] = {};
 #pragma unroll
     for (int wi = 0; wi < 4; ++wi) {
         const uint32_t word = words[wi];
 #pragma unroll
         for (int bi = 0; bi < 4; ++bi) {
             const uint32_t byte = (word >> (bi * 8)) & 0xFFu;
-            const int q0 =
-                static_cast<int>((byte & 0x0Fu) ^ 8u) - 8;
-            const int q1 =
-                static_cast<int>(((byte >> 4) & 0x0Fu) ^ 8u) - 8;
+            const int q0 = static_cast<int>((byte & 0x0Fu) ^ 8u) - 8;
+            const int q1 = static_cast<int>(((byte >> 4) & 0x0Fu) ^ 8u) - 8;
             const int j = wi * 8 + bi * 2;
-            sum = fmaf(static_cast<float>(q0), xs[j], sum);
-            sum = fmaf(static_cast<float>(q1), xs[j + 1], sum);
+            sums[bi] = fmaf(static_cast<float>(q0), xs[j], sums[bi]);
+            sums[bi] = fmaf(static_cast<float>(q1), xs[j + 1], sums[bi]);
         }
     }
-    return sum;
+    return (sums[0] + sums[2]) + (sums[1] + sums[3]);
+}
+
+/* Variant of dot_int4_group32 using a 16-entry shared-memory signed int4
+ * lookup table. All 16 entries occupy distinct banks, so lookups are
+ * conflict-free and avoid the per-element int->float conversion pipe. */
+__device__ __forceinline__ float dot_int4_group32_lut(const uint4& packed,
+                                                      const float xs[32],
+                                                      const float* lut) {
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+    float sums[4] = {};
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t word = words[wi];
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+            const uint32_t byte = (word >> (bi * 8)) & 0xFFu;
+            const int j = wi * 8 + bi * 2;
+            sums[bi] = fmaf(lut[byte & 0x0Fu], xs[j], sums[bi]);
+            sums[bi] = fmaf(lut[byte >> 4], xs[j + 1], sums[bi]);
+        }
+    }
+    return (sums[0] + sums[2]) + (sums[1] + sums[3]);
 }
 
 /* Reads one logical weight element from dense f32 or a canonical quantized

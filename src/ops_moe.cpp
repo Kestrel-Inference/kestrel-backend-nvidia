@@ -147,7 +147,8 @@ struct ExpertCopies {
         const auto* in = static_cast<const uint8_t*>(src);
         while (remaining > 0 && error == cudaSuccess) {
             const size_t count = std::min(remaining, limit);
-            error = cudaMemcpyAsync(out, in, count, cudaMemcpyHostToDevice, stream);
+            error = cudaMemcpyAsync(out, in, count, cudaMemcpyHostToDevice,
+                                    stream);
             remaining -= count;
             out += count;
             in += count;

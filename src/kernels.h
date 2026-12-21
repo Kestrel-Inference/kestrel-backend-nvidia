@@ -422,6 +422,11 @@ KestrelStatus launch_gemm(const void* a,
                          float alpha,
                          float beta,
                          cudaStream_t stream);
+KestrelStatus launch_gemm_quantized_gemv_post(
+    const WeightDesc& weight, const void* a, void* c, uint32_t dtype,
+    uint64_t n, uint64_t k, int epilogue, float divisor,
+    cudaStream_t stream);
+
 KestrelStatus launch_gemm_quantized(const WeightDesc& weight,
                                    const void* a,
                                    void* c,

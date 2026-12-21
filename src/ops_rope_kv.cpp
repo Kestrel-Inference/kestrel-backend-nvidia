@@ -90,7 +90,7 @@ KestrelStatus api_rope(KestrelContext* context,
                                            sizeof(uint32_t))) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
-        if (!is_stream_capturing(stream)) {
+        if (!is_stream_capturing(stream) && tokens > 1) {
             std::vector<uint32_t> position_values(static_cast<size_t>(tokens));
             status =
                 download_sync(stream, position_values.data(), positions.data,

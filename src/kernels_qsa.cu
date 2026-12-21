@@ -444,7 +444,7 @@ __device__ __forceinline__ uint32_t qsa_float_to_ordered_u32(float f) {
     return u ^ mask;
 }
 
-constexpr int kQsaSelFastThreads = 256;
+constexpr int kQsaSelFastThreads = 512;
 constexpr int kQsaSelFastMaxGroups = 2048;
 constexpr int kQsaSelFastMaxChunks = 32;
 
@@ -453,7 +453,7 @@ __global__ void qsa_select_fast_kernel(QsaSelectParams p) {
     [[maybe_unused]] constexpr int kMaxIters = (VEC == 1) ? kQsaSelFastMaxChunks
                                                           : kQsaSelFastMaxChunks / VEC;
     __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_chunk[256];
+    __shared__ uint32_t s_chunk[kQsaSelFastThreads];
     __shared__ uint32_t s_sel_keys[kQsaSelFastMaxGroups];
     __shared__ uint32_t s_sel_ids[kQsaSelFastMaxGroups];
     __shared__ uint32_t s_counter;
@@ -608,6 +608,13 @@ __global__ void qsa_select_fast_kernel(QsaSelectParams p) {
     __syncthreads();
 
     const uint64_t k_count = k;
+    if (k_count == complete) {
+        for (uint64_t idx = tid; idx < k_count; idx += blockDim.x) {
+            s_sel_keys[idx] = qsa_float_to_ordered_u32(scores[idx]);
+            s_sel_ids[idx] = static_cast<uint32_t>(idx);
+        }
+        __syncthreads();
+    } else {
     uint32_t prefix = 0;
     uint32_t mask = 0;
     uint64_t rem = k_count;
@@ -704,6 +711,7 @@ __global__ void qsa_select_fast_kernel(QsaSelectParams p) {
             }
         }
         __syncthreads();
+    }
     }
     int n = 1;
     while (n < static_cast<int>(k_count)) {

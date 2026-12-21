@@ -181,7 +181,7 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
         return KESTREL_ERR_INVALID_ARG;
     }
     uint64_t max_new_groups = 0;
-    if (is_stream_capturing(stream)) {
+    if (is_stream_capturing(stream) || tokens <= 1) {
         if (tokens == 0) return KESTREL_OK;
         const uint64_t upper_groups =
             (tokens + args->compress_ratio - 1) / args->compress_ratio;
@@ -407,7 +407,7 @@ KestrelStatus run_qsa_attention(const KestrelContext* context,
     if (num_tokens > 0 && num_seqs == 0) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (!is_stream_capturing(stream)) {
+    if (!is_stream_capturing(stream) && num_tokens > 1) {
         std::vector<uint32_t> seq_lens(static_cast<size_t>(num_seqs));
         std::vector<uint32_t> query_lens(static_cast<size_t>(num_seqs));
         if (num_seqs > 0) {
