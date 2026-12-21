@@ -188,6 +188,84 @@ __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
     }
 }
 
+/* Small-batch weight-stationary quantized GEMV. One warp owns one output
+ * row and reuses each decoded W4 scale group across up to eight tokens,
+ * returning all token rows to the caller in one kernel launch. */
+template <typename T>
+__global__ void gemm_quant_gemv_batch_kernel(const T* __restrict__ a,
+                                             WeightDesc weight,
+                                             T* __restrict__ c, uint64_t m,
+                                             uint64_t n, uint64_t k) {
+    __shared__ float int4_lut[16];
+    const unsigned tid = threadIdx.x;
+    if (tid < 16u) {
+        int4_lut[tid] =
+            static_cast<float>((static_cast<int>(tid) ^ 8) - 8);
+    }
+    __syncthreads();
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    const uint64_t groups = k >> 5;
+    const uint64_t row_bytes = k >> 1;
+    const bool w_aligned =
+        (reinterpret_cast<uintptr_t>(weight.qdata) & 15u) == 0;
+    const bool x_aligned =
+        (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+    for (uint64_t row =
+             static_cast<uint64_t>(blockIdx.x) * kGemvWarps + warp;
+         row < n;
+         row += static_cast<uint64_t>(gridDim.x) * kGemvWarps) {
+        const uint8_t* row_data = weight.qdata + row * row_bytes;
+        const uint16_t* row_scales = weight.scales + row * groups;
+        float acc0[8] = {};
+        float acc1[8] = {};
+        for (uint64_t group = lane; group < groups; group += 32) {
+            const uint4 packed = load_uint4_safe(
+                row_data + (group << 4), w_aligned);
+            const float scale = f16_bits_to_f32(row_scales[group]);
+            const uint32_t words[4] = {packed.x, packed.y, packed.z,
+                                       packed.w};
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                float q[16];
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const int word_index = half * 2 + (p >> 2);
+                    const uint32_t byte =
+                        (words[word_index] >> ((p & 3) * 8)) & 0xFFu;
+                    q[p * 2] = int4_lut[byte & 0x0Fu] * scale;
+                    q[p * 2 + 1] = int4_lut[byte >> 4] * scale;
+                }
+                const uint64_t col = (group << 5) + half * 16;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (static_cast<uint64_t>(t) >= m) {
+                        break;
+                    }
+                    float xs[16];
+                    load_x16_values(a + static_cast<uint64_t>(t) * k + col,
+                                    x_aligned, xs);
+#pragma unroll
+                    for (int i = 0; i < 16; i += 2) {
+                        acc0[t] = fmaf(q[i], xs[i], acc0[t]);
+                        acc1[t] = fmaf(q[i + 1], xs[i + 1], acc1[t]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (static_cast<uint64_t>(t) >= m) {
+                break;
+            }
+            const float sum = warp_reduce_sum(acc0[t] + acc1[t]);
+            if (lane == 0) {
+                store_float(c + static_cast<uint64_t>(t) * n + row, sum);
+            }
+        }
+    }
+}
+
 /* Narrow-K GEMV: several output rows share one warp so small reductions keep
  * all lanes busy (Width lanes cooperatively reduce one row). */
 template <typename T, int Width>
@@ -876,6 +954,17 @@ KestrelStatus launch_gemm_quantized_typed(const WeightDesc& weight,
     }
     if (epilogue != 0) {
         return KESTREL_ERR_UNSUPPORTED;
+    }
+    if (m >= 2 && m <= 8 && n > 0 &&
+        weight.kind == KESTREL_QUANT_BLOCK_SCALED &&
+        (k % 32) == 0 && alpha == 1.0f && beta == 0.0f &&
+        has_bias == 0) {
+        const uint64_t needed = (n + kGemvWarps - 1) / kGemvWarps;
+        const unsigned blocks = static_cast<unsigned>(
+            needed > 65535u ? 65535u : needed);
+        gemm_quant_gemv_batch_kernel<T><<<blocks, kGemvThreads, 0, stream>>>(
+            static_cast<const T*>(a), weight, static_cast<T*>(c), m, n, k);
+        return check_kernel_launch();
     }
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         if (m >= 64 && n >= 128 &&
