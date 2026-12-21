@@ -178,39 +178,43 @@ __device__ __forceinline__ float native_decode_e8m0(uint8_t code) {
 }
 
 __device__ __forceinline__ float native_decode_e2m1(uint8_t code) {
-    const float values[8] = {0.0f, 0.5f, 1.0f, 1.5f,
-                             2.0f, 3.0f, 4.0f, 6.0f};
-    const float magnitude = values[code & 0x07u];
-    return (code & 0x08u) != 0 ? -magnitude : magnitude;
+    // High bytes of the eight positive binary16 magnitudes. PRMT selects
+    // a byte in registers, avoiding a dynamically indexed local array.
+    const unsigned high = __byte_perm(0x3e3c3800u, 0x46444240u, code & 7u);
+    const unsigned sign = static_cast<unsigned>(code & 8u) << 12u;
+    return __half2float(__ushort_as_half(
+        static_cast<unsigned short>(sign | ((high & 255u) << 8u))));
+}
+
+// Expand four nibbles in one PRMT lookup. Each E2M1 magnitude has an
+// exact binary16 representation with a zero low byte. Keep the sign of zero.
+__device__ __forceinline__ void native_e2m1_quad(unsigned packed, float* values) {
+    const unsigned abs = __byte_perm(0x3e3c3800u, 0x46444240u, packed & 0x7777u);
+    const unsigned signs = __byte_perm(0u, 0x80808080u, (packed >> 1u) & 0x4444u);
+    const unsigned high = abs | signs;
+    const unsigned lo = __byte_perm(0u, high, 0x5040u);
+    const unsigned hi = __byte_perm(0u, high, 0x7060u);
+    const float2 a = __half22float2(__halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(lo)),
+        __ushort_as_half(static_cast<unsigned short>(lo >> 16u))));
+    const float2 b = __half22float2(__halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(hi)),
+        __ushort_as_half(static_cast<unsigned short>(hi >> 16u))));
+    values[0] = a.x;
+    values[1] = a.y;
+    values[2] = b.x;
+    values[3] = b.y;
 }
 
 __device__ __forceinline__ float native_decode_e4m3(uint8_t byte) {
     const uint32_t sign = static_cast<uint32_t>(byte & 0x80u) << 24u;
-    const uint32_t exp = (static_cast<uint32_t>(byte) >> 3u) & 0x0Fu;
-    const uint32_t frac = static_cast<uint32_t>(byte) & 0x07u;
-    if (exp == 0u) {
-        if (frac == 0u) {
-            return __uint_as_float(sign);
-        }
-        uint32_t mantissa = frac;
-        int32_t unbiased_exp = -6; /* 1 - bias(7) */
-        while ((mantissa & 0x08u) == 0u) {
-            mantissa <<= 1u;
-            --unbiased_exp;
-        }
-        const uint32_t exp_bits =
-            static_cast<uint32_t>(unbiased_exp + 127) << 23u;
-        const uint32_t frac_bits = (mantissa & 0x07u) << 20u;
-        return __uint_as_float(sign | exp_bits | frac_bits);
-    }
-    if (exp == 0x0Fu && frac == 0x07u) {
-        return __uint_as_float(sign | 0x7fc00000u);
-    }
-    const int32_t unbiased_exp = static_cast<int32_t>(exp) - 7;
-    const uint32_t exp_bits =
-        static_cast<uint32_t>(unbiased_exp + 127) << 23u;
-    const uint32_t frac_bits = frac << 20u;
-    return __uint_as_float(sign | exp_bits | frac_bits);
+    const uint32_t bits = byte & 127u;
+    // E4M3FN subnormals are integer multiples of 2^-9. Preserve signed
+    // zero and the two NaN encodings used by the canonical codec.
+    const uint32_t magnitude = bits < 8u
+        ? __float_as_uint(static_cast<float>(bits) * 0x1p-9f)
+        : (bits == 127u ? 0x7fc00000u : (120u << 23u) + (bits << 20u));
+    return __uint_as_float(sign | magnitude);
 }
 
 __device__ __forceinline__ float native_decode_e5m2(uint8_t byte) {

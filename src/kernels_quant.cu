@@ -1,6 +1,7 @@
 #include "kernels.h"
 
 #include "kernels_common.cuh"
+#include "nvfp4_mma.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -17,10 +18,41 @@ constexpr uint64_t kMaxSharedCols = 8192;
 constexpr int kTileK = 32;
 constexpr int kTilePad = 4;
 
+// A lane reads one complete NVFP4 scale group. Apply both scales before
+// the FP32 dot product. Four independent accumulators shorten the FMA
+// dependency chain. The reduction order differs from the scalar path.
+template <typename T>
+__device__ __forceinline__ float nvfp4_group_dot(const T* a, WeightDesc weight,
+                                                  uint64_t row, uint64_t k,
+                                                  unsigned lane) {
+    const auto* codes = reinterpret_cast<const uint2*>(weight.qdata + row * (k >> 1));
+    const auto* scales = reinterpret_cast<const uint8_t*>(weight.scales) + row * (k >> 4);
+    float sum = 0.0f;
+    for (uint64_t group = lane; group < (k >> 4); group += 32) {
+        const uint2 packed = codes[group];
+        const float scale = native_decode_e4m3(scales[group]);
+        float parts[4] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float q[4], x[4];
+            const uint32_t word = i < 2 ? packed.x : packed.y;
+            native_e2m1_quad(word >> ((i & 1) * 16), q);
+            load_vec_as_float<T, 4>(a + group * 16 + 4 * i, x);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                parts[j] = fmaf((q[j] * scale) * weight.global_scale, x[j], parts[j]);
+            }
+        }
+        const float dot = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+        sum += dot;
+    }
+    return sum;
+}
+
 /* Quantized GEMV: one warp per output row, lanes sweep the row one column
  * per lane stride-32 so shared activation loads are bank-conflict-free and
  * weight bytes/scales are coalesced/broadcast. */
-template <typename T>
+template <typename T, bool Nvfp4 = false>
 __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
                                        WeightDesc weight,
                                        T* __restrict__ c,
@@ -47,7 +79,9 @@ __global__ void gemm_quant_gemv_kernel(const T* __restrict__ a,
          row < n;
          row += static_cast<uint64_t>(gridDim.x) * kGemvWarps) {
         float sum = 0.0f;
-        if (weight.kind == KESTREL_QUANT_BLOCK_SCALED) {
+        if constexpr (Nvfp4) {
+            sum = nvfp4_group_dot(a, weight, row, k, lane);
+        } else if (weight.kind == KESTREL_QUANT_BLOCK_SCALED) {
             const uint64_t groups = k >> 5;
             const uint8_t* row_bytes = weight.qdata + row * (k >> 1);
             const uint16_t* row_scales = weight.scales + row * groups;
@@ -264,7 +298,22 @@ __global__ void gemm_quant_tiled_kernel(const T* __restrict__ a,
                 } else if (w_row_valid) {
                     const uint64_t col0 =
                         k0 + static_cast<uint64_t>(w_chunk) * 8;
-                    if (native_device_is_weight_codec(weight.kind)) {
+                    if (weight.kind == KESTREL_QUANT_NVFP4 && col0 < k &&
+                        (reinterpret_cast<uintptr_t>(weight.qdata) & 3u) == 0) {
+                        // NVFP4 rows are aligned to 16 columns. Each group
+                        // of eight stays inside one scale block.
+                        const uint64_t pos = w_n * k + col0;
+                        const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                            weight.qdata + (pos >> 1));
+                        const auto* scales = reinterpret_cast<const uint8_t*>(weight.scales);
+                        const float scale = native_decode_e4m3(scales[pos >> 4]);
+                        native_e2m1_quad(packed, wvals);
+                        native_e2m1_quad(packed >> 16u, wvals + 4);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            wvals[j] = (wvals[j] * scale) * weight.global_scale;
+                        }
+                    } else if (native_device_is_weight_codec(weight.kind)) {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             if (col0 + j < k) {
@@ -446,9 +495,18 @@ KestrelStatus launch_gemm_quantized_typed(const WeightDesc& weight,
                                          float beta,
                                          cudaStream_t stream) {
     if (m == 1) {
+        const bool grouped = weight.kind == KESTREL_QUANT_NVFP4 && sizeof(T) == 2 &&
+            (reinterpret_cast<uintptr_t>(a) % (4 * sizeof(T))) == 0 &&
+            (reinterpret_cast<uintptr_t>(weight.qdata) % alignof(uint2)) == 0;
         const uint64_t needed = (n + kGemvWarps - 1) / kGemvWarps;
         const unsigned blocks = static_cast<unsigned>(
             needed > 65535u ? 65535u : needed);
+        if (grouped) {
+            gemm_quant_gemv_kernel<T, true><<<blocks, kGemvThreads, 0, stream>>>(
+                static_cast<const T*>(a), weight, static_cast<T*>(c),
+                static_cast<const T*>(bias), has_bias, n, k, alpha, beta, 0);
+            return check_kernel_launch();
+        }
         const int use_shared = k <= kMaxSharedCols ? 1 : 0;
         const size_t shared_bytes =
             use_shared != 0 ? static_cast<size_t>(k) * sizeof(float) : 0;
@@ -549,6 +607,30 @@ KestrelStatus launch_gemm_quantized(const WeightDesc& weight,
             return launch_gemm_quantized_typed<__half>(
                 weight, a, c, bias, has_bias, m, n, k, alpha, beta, stream);
         case KESTREL_DTYPE_BF16:
+            if constexpr (nvfp4_mma_build()) {
+                if (weight.kind == KESTREL_QUANT_NVFP4 && m >= 2 &&
+                    m <= 65535u * 16u && n % 16 == 0 && n / 16 <= 0x7fffffffu &&
+                    k >= 512 && k % 64 == 0 && !has_bias && alpha == 1.0f &&
+                    beta == 0.0f && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0 &&
+                    reinterpret_cast<uintptr_t>(weight.qdata) % alignof(uint2) == 0) {
+                    // Wide tiles halve weight decoding, but a short K or a narrow
+                    // output grid cannot amortize the extra registers and reduction.
+                    const bool wide = m % 32 == 0 && n >= 4096 && k >= 4096;
+                    const unsigned rows = wide ? 32 : 16;
+                    const dim3 grid(static_cast<unsigned>(n / 16),
+                                    static_cast<unsigned>((m + rows - 1) / rows));
+                    const auto* input = static_cast<const __nv_bfloat16*>(a);
+                    auto* output = static_cast<__nv_bfloat16*>(c);
+                    if (m <= 8) {
+                        nvfp4_mma<1><<<grid, 256, 0, stream>>>(input, weight, output, m, n, k);
+                    } else if (wide) {
+                        nvfp4_mma<4><<<grid, 256, 0, stream>>>(input, weight, output, m, n, k);
+                    } else {
+                        nvfp4_mma<2><<<grid, 256, 0, stream>>>(input, weight, output, m, n, k);
+                    }
+                    return check_kernel_launch();
+                }
+            }
             return launch_gemm_quantized_typed<__nv_bfloat16>(
                 weight, a, c, bias, has_bias, m, n, k, alpha, beta, stream);
         default:

@@ -1,4 +1,5 @@
 #include "glimmer_kernels.h"
+#include "glimmer_attention_w4.cuh"
 
 #include "kernels.h"
 #include "kernels_common.cuh"
@@ -272,6 +273,21 @@ KestrelStatus launch_glimmer_paged_attention_quant(
         return KESTREL_OK;
     }
     const size_t max_shared = current_device_max_dynamic_shared_bytes();
+    if (params.dtype == KESTREL_DTYPE_BF16 &&
+        params.quant_kind == KESTREL_GLIMMER_KV_QUANT_W4 &&
+        params.num_seqs == 1 && params.head_dim == 128 &&
+        params.block_size == 16 && params.row_bytes == 72 &&
+        params.groups == 4 && params.data_bytes_per_group == 16) {
+        const uint64_t pairs = params.num_tokens * params.num_q_heads;
+        const unsigned blocks = pairs > 4ull * 65535 ? 65535u :
+            static_cast<unsigned>((pairs + 3) / 4);
+        if (pairs <= 1024) {
+            glimmer_attention_w4_128<8><<<static_cast<unsigned>(pairs), 256, 0, stream>>>(params);
+        } else {
+            glimmer_attention_w4_128<1><<<blocks, 128, 0, stream>>>(params);
+        }
+        return check_kernel_launch();
+    }
     const uint64_t shared4 =
         (5ull * params.head_dim + 8ull) * sizeof(double);
     if (shared4 <= static_cast<uint64_t>(max_shared)) {
