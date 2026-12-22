@@ -1,6 +1,7 @@
 #include "api_functions.h"
 
 #include "kernels.h"
+#include "kernels_fp4.h"
 #include "native_quant.h"
 #include "validation.h"
 
@@ -124,7 +125,12 @@ uint64_t host_scale_bytes_for_pool(const KestrelExpertPool* pool,
 struct ExpertCopies {
     cudaStream_t stream;
     bool nvfp4;
+    bool pageable = false;
     cudaError_t error = cudaSuccess;
+    /* Caller marks every source buffer as persistent/full-lifetime pinned and
+     * opts out of the staging ring and final drain; each segment is a single
+     * direct DMA from the caller's pinned pointer. */
+    bool direct = false;
 
     void operator()(void* dst, const void* src, uint64_t bytes) {
         if (error != cudaSuccess || bytes == 0) {
@@ -133,13 +139,19 @@ struct ExpertCopies {
         constexpr size_t chunk = 128 * 1024;
         size_t remaining = static_cast<size_t>(bytes);
         size_t limit = remaining;
-        if (nvfp4 && remaining > chunk) {
-            cudaPointerAttributes attrs{};
-            error = cudaPointerGetAttributes(&attrs, src);
-            if (error != cudaSuccess) {
-                return;
-            }
-            if (attrs.type == cudaMemoryTypeUnregistered) {
+        if (!direct && nvfp4 && remaining > chunk) {
+            if (!pageable) {
+                cudaPointerAttributes attrs{};
+                error = cudaPointerGetAttributes(&attrs, src);
+                if (error != cudaSuccess) {
+                    return;
+                }
+                if (attrs.type != cudaMemoryTypeUnregistered) {
+                    limit = remaining;
+                } else {
+                    limit = chunk;
+                }
+            } else {
                 limit = chunk;
             }
         }
@@ -162,6 +174,23 @@ struct ExpertCopies {
         return cuda_to_status(error == cudaSuccess ? sync : error);
     }
 };
+
+bool host_pointer_pageable(const void* ptr) {
+    if (ptr == nullptr) {
+        return true;
+    }
+    cudaPointerAttributes attrs{};
+    cudaError_t error = cudaPointerGetAttributes(&attrs, ptr);
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attrs.type == cudaMemoryTypeUnregistered;
+}
+
+size_t align_stage_up(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
 
 KestrelStatus validate_host_quant_matrix(
     const KestrelHostQuantMatrix* matrix,
@@ -1116,46 +1145,251 @@ KestrelStatus api_expert_pool_upload_batch(
         if (status != KESTREL_OK) {
             return status;
         }
-        ExpertCopies issue_copy{stream->cuda_stream, pool->quant_kind == KESTREL_QUANT_NVFP4};
-        for (uint64_t index = 0; index < count && issue_copy.error == cudaSuccess;
-             ++index) {
+        const bool nvfp4 = pool->quant_kind == KESTREL_QUANT_NVFP4;
+        /* Optional caller marker bit in HostQuantMatrix.cache_key (layer<<32 |
+         * expert today, bit 63 unused). When set on both matrices of every
+         * upload and every source pointer is pinned, the caller guarantees the
+         * pinned buffers outlive the stream's copies, so the backend issues
+         * direct asynchronous DMAs and returns without staging or draining. */
+        constexpr uint64_t kPinnedUploadMarker = 1ull << 63;
+        bool all_pinned_marked = true;
+        bool all_pageable = true;
+        for (uint64_t index = 0; index < count; ++index) {
             const KestrelExpertUpload& entry = uploads[index];
-            const UploadPlan& plan = plans[static_cast<size_t>(index)];
-            auto* gate_up_data_dst =
-                static_cast<uint8_t*>(pool->gate_up_data) +
-                static_cast<size_t>(plan.gate_up_data_offset);
-            auto* gate_up_scales_dst =
-                pool->gate_up_scale_bytes == 0
-                    ? nullptr
-                    : static_cast<uint8_t*>(pool->gate_up_scales) +
-                          static_cast<size_t>(plan.gate_up_scale_offset);
-            auto* down_data_dst =
-                static_cast<uint8_t*>(pool->down_data) +
-                static_cast<size_t>(plan.down_data_offset);
-            auto* down_scales_dst =
-                pool->down_scale_bytes == 0
-                    ? nullptr
-                    : static_cast<uint8_t*>(pool->down_scales) +
-                          static_cast<size_t>(plan.down_scale_offset);
-            issue_copy(gate_up_data_dst, entry.gate_up.data,
-                       pool->gate_up_data_bytes);
-            issue_copy(gate_up_scales_dst, entry.gate_up.scales,
-                       pool->gate_up_scale_bytes);
-            issue_copy(down_data_dst, entry.down.data,
-                       pool->down_data_bytes);
-            issue_copy(down_scales_dst, entry.down.scales,
-                       pool->down_scale_bytes);
-            if (pool->quant_kind == KESTREL_QUANT_NVFP4) {
-                const uint64_t slot_index = static_cast<uint64_t>(entry.slot);
-                issue_copy(pool->gate_up_global_scales + slot_index,
-                           static_cast<const uint8_t*>(entry.gate_up.scales) +
-                               pool->gate_up_scale_bytes,
-                           4u);
-                issue_copy(pool->down_global_scales + slot_index,
-                           static_cast<const uint8_t*>(entry.down.scales) +
-                               pool->down_scale_bytes,
-                           4u);
+            if (all_pinned_marked &&
+                (((entry.gate_up.cache_key & kPinnedUploadMarker) == 0) ||
+                 ((entry.down.cache_key & kPinnedUploadMarker) == 0))) {
+                all_pinned_marked = false;
             }
+            if (all_pageable) {
+                bool entry_pageable = true;
+                if (pool->gate_up_data_bytes > 0 &&
+                    !host_pointer_pageable(entry.gate_up.data)) {
+                    entry_pageable = false;
+                }
+                if (pool->gate_up_scale_bytes > 0 &&
+                    !host_pointer_pageable(entry.gate_up.scales)) {
+                    entry_pageable = false;
+                }
+                if (pool->down_data_bytes > 0 &&
+                    !host_pointer_pageable(entry.down.data)) {
+                    entry_pageable = false;
+                }
+                if (pool->down_scale_bytes > 0 &&
+                    !host_pointer_pageable(entry.down.scales)) {
+                    entry_pageable = false;
+                }
+                if (nvfp4) {
+                    const auto* gate_tail =
+                        static_cast<const uint8_t*>(entry.gate_up.scales) +
+                        pool->gate_up_scale_bytes;
+                    const auto* down_tail =
+                        static_cast<const uint8_t*>(entry.down.scales) +
+                        pool->down_scale_bytes;
+                    if (!host_pointer_pageable(gate_tail) ||
+                        !host_pointer_pageable(down_tail)) {
+                        entry_pageable = false;
+                    }
+                }
+                if (!entry_pageable) {
+                    all_pageable = false;
+                }
+            }
+            if (all_pinned_marked) {
+                bool entry_pinned = true;
+                if (pool->gate_up_data_bytes > 0 &&
+                    host_pointer_pageable(entry.gate_up.data)) {
+                    entry_pinned = false;
+                }
+                if (pool->gate_up_scale_bytes > 0 &&
+                    host_pointer_pageable(entry.gate_up.scales)) {
+                    entry_pinned = false;
+                }
+                if (pool->down_data_bytes > 0 &&
+                    host_pointer_pageable(entry.down.data)) {
+                    entry_pinned = false;
+                }
+                if (pool->down_scale_bytes > 0 &&
+                    host_pointer_pageable(entry.down.scales)) {
+                    entry_pinned = false;
+                }
+                if (nvfp4) {
+                    const auto* gate_tail =
+                        static_cast<const uint8_t*>(entry.gate_up.scales) +
+                        pool->gate_up_scale_bytes;
+                    const auto* down_tail =
+                        static_cast<const uint8_t*>(entry.down.scales) +
+                        pool->down_scale_bytes;
+                    if (host_pointer_pageable(gate_tail) ||
+                        host_pointer_pageable(down_tail)) {
+                        entry_pinned = false;
+                    }
+                }
+                if (!entry_pinned) {
+                    all_pinned_marked = false;
+                }
+            }
+        }
+        auto emit_batch = [&](auto&& copy_segment) -> KestrelStatus {
+            for (uint64_t index = 0; index < count; ++index) {
+                const KestrelExpertUpload& entry = uploads[index];
+                const UploadPlan& plan = plans[static_cast<size_t>(index)];
+                auto* gate_up_data_dst =
+                    static_cast<uint8_t*>(pool->gate_up_data) +
+                    static_cast<size_t>(plan.gate_up_data_offset);
+                auto* gate_up_scales_dst =
+                    pool->gate_up_scale_bytes == 0
+                        ? nullptr
+                        : static_cast<uint8_t*>(pool->gate_up_scales) +
+                              static_cast<size_t>(plan.gate_up_scale_offset);
+                auto* down_data_dst =
+                    static_cast<uint8_t*>(pool->down_data) +
+                    static_cast<size_t>(plan.down_data_offset);
+                auto* down_scales_dst =
+                    pool->down_scale_bytes == 0
+                        ? nullptr
+                        : static_cast<uint8_t*>(pool->down_scales) +
+                              static_cast<size_t>(plan.down_scale_offset);
+                if (pool->gate_up_data_bytes > 0) {
+                    status = copy_segment(gate_up_data_dst, entry.gate_up.data,
+                                          pool->gate_up_data_bytes);
+                    if (status != KESTREL_OK) return status;
+                }
+                if (pool->gate_up_scale_bytes > 0) {
+                    status = copy_segment(gate_up_scales_dst,
+                                          entry.gate_up.scales,
+                                          pool->gate_up_scale_bytes);
+                    if (status != KESTREL_OK) return status;
+                }
+                if (pool->down_data_bytes > 0) {
+                    status = copy_segment(down_data_dst, entry.down.data,
+                                          pool->down_data_bytes);
+                    if (status != KESTREL_OK) return status;
+                }
+                if (pool->down_scale_bytes > 0) {
+                    status = copy_segment(down_scales_dst, entry.down.scales,
+                                          pool->down_scale_bytes);
+                    if (status != KESTREL_OK) return status;
+                }
+                if (nvfp4) {
+                    const uint64_t slot_index =
+                        static_cast<uint64_t>(entry.slot);
+                    status = copy_segment(
+                        pool->gate_up_global_scales + slot_index,
+                        static_cast<const uint8_t*>(entry.gate_up.scales) +
+                            pool->gate_up_scale_bytes,
+                        4u);
+                    if (status != KESTREL_OK) return status;
+                    status = copy_segment(
+                        pool->down_global_scales + slot_index,
+                        static_cast<const uint8_t*>(entry.down.scales) +
+                            pool->down_scale_bytes,
+                        4u);
+                    if (status != KESTREL_OK) return status;
+                }
+            }
+            return KESTREL_OK;
+        };
+        if (all_pinned_marked) {
+            ExpertCopies issue_copy{stream->cuda_stream, nvfp4, false};
+            issue_copy.direct = true;
+            status = emit_batch([&](void* dst, const void* src,
+                                    uint64_t bytes) -> KestrelStatus {
+                issue_copy(dst, src, bytes);
+                return issue_copy.error == cudaSuccess
+                           ? KESTREL_OK
+                           : cuda_to_status(issue_copy.error);
+            });
+            if (status != KESTREL_OK) {
+                (void)cudaStreamSynchronize(stream->cuda_stream);
+                return status;
+            }
+            if (issue_copy.error != cudaSuccess) {
+                (void)cudaStreamSynchronize(stream->cuda_stream);
+                return cuda_to_status(issue_copy.error);
+            }
+            return KESTREL_OK;
+        }
+        if (all_pageable) {
+            ExpertCopies issue_copy{stream->cuda_stream, nvfp4, true};
+            status = emit_batch([&](void* dst, const void* src,
+                                    uint64_t bytes) -> KestrelStatus {
+                issue_copy(dst, src, bytes);
+                return issue_copy.error == cudaSuccess
+                           ? KESTREL_OK
+                           : cuda_to_status(issue_copy.error);
+            });
+            if (status != KESTREL_OK) {
+                (void)cudaStreamSynchronize(stream->cuda_stream);
+            }
+            return status;
+        }
+        size_t staged_total = 0;
+        auto add_staged = [&](uint64_t bytes) -> bool {
+            if (bytes == 0) return true;
+            size_t aligned = align_stage_up(staged_total, 256u);
+            if (bytes > static_cast<uint64_t>(
+                            std::numeric_limits<size_t>::max() - aligned)) {
+                return false;
+            }
+            staged_total = aligned + static_cast<size_t>(bytes);
+            return true;
+        };
+        for (uint64_t index = 0; index < count; ++index) {
+            if (!add_staged(pool->gate_up_data_bytes) ||
+                !add_staged(pool->gate_up_scale_bytes) ||
+                !add_staged(pool->down_data_bytes) ||
+                !add_staged(pool->down_scale_bytes) ||
+                (nvfp4 && (!add_staged(4u) || !add_staged(4u)))) {
+                return KESTREL_ERR_OUT_OF_MEMORY;
+            }
+        }
+        void* staged = nullptr;
+        void* token = nullptr;
+        if (pinned_stage_acquire(staged_total, &staged, &token)) {
+            size_t cursor = 0;
+            status = emit_batch([&](void* dst, const void* src,
+                                    uint64_t bytes) -> KestrelStatus {
+                size_t offset = align_stage_up(cursor, 256u);
+                if (bytes > static_cast<uint64_t>(
+                                std::numeric_limits<size_t>::max() - offset)) {
+                    return KESTREL_ERR_OUT_OF_MEMORY;
+                }
+                std::memcpy(static_cast<uint8_t*>(staged) + offset, src,
+                            static_cast<size_t>(bytes));
+                cudaError_t error = cudaMemcpyAsync(
+                    dst, static_cast<const uint8_t*>(staged) + offset,
+                    static_cast<size_t>(bytes), cudaMemcpyHostToDevice,
+                    stream->cuda_stream);
+                if (error != cudaSuccess) {
+                    return cuda_to_status(error);
+                }
+                cursor = offset + static_cast<size_t>(bytes);
+                return KESTREL_OK;
+            });
+            if (status != KESTREL_OK) {
+                (void)cudaStreamSynchronize(stream->cuda_stream);
+                pinned_stage_abort(token);
+                return status;
+            }
+            status = pinned_stage_commit(token, stream->cuda_stream);
+            if (status != KESTREL_OK) {
+                (void)cudaStreamSynchronize(stream->cuda_stream);
+                pinned_stage_abort(token);
+            }
+            return status;
+        }
+        ExpertCopies issue_copy{stream->cuda_stream, nvfp4, false};
+        status = emit_batch([&](void* dst, const void* src,
+                                uint64_t bytes) -> KestrelStatus {
+            issue_copy(dst, src, bytes);
+            return issue_copy.error == cudaSuccess
+                       ? KESTREL_OK
+                       : cuda_to_status(issue_copy.error);
+        });
+        if (status != KESTREL_OK) {
+            (void)cudaStreamSynchronize(stream->cuda_stream);
+            return status;
         }
         return issue_copy.finish();
     });
@@ -1487,11 +1721,50 @@ KestrelStatus api_moe_forward_cached(
                 ? shared_intermediate
                 : intermediate;
         const uint64_t slots = top_k + (shared_present ? 1 : 0);
+        const bool shared_kind_ok =
+            !shared_present ||
+            ((shared_gate_up_desc.kind == KESTREL_QUANT_NVFP4 ||
+              shared_gate_up_desc.kind == KESTREL_QUANT_BLOCK_SCALED) &&
+             (shared_down_desc.kind == KESTREL_QUANT_NVFP4 ||
+              shared_down_desc.kind == KESTREL_QUANT_BLOCK_SCALED) &&
+             shared_gate_up_desc.kind == shared_down_desc.kind &&
+             (shared_intermediate % 64) == 0 &&
+             (shared_intermediate % 16) == 0 &&
+             (shared_intermediate / 16) <= 65535u);
+        const bool shared_nvfp4 =
+            shared_present && shared_gate_up_desc.kind == KESTREL_QUANT_NVFP4;
+        /* The fused FP4 down kernel requires a 128-column shared K stage. */
+        const bool shared_nvfp4_fused_ok =
+            !shared_nvfp4 || (shared_intermediate % 128) == 0;
+        const bool fp4_fused_ok =
+            tokens > 128 && moe_fused_fp4_available() &&
+            pool->quant_kind == KESTREL_QUANT_NVFP4 &&
+            hidden.dtype == KESTREL_DTYPE_BF16 &&
+            (hidden_size % 128) == 0 && (intermediate % 128) == 0 &&
+            (max_intermediate % 128) == 0 &&
+            intermediate == max_intermediate &&
+            num_experts <= 65535u && (intermediate / 16) <= 65535u &&
+            (hidden_size / 64) <= 65535u && shared_kind_ok &&
+            shared_nvfp4_fused_ok;
         MoeQuantGroupPlan group_plan{};
-        const bool use_grouped = plan_moe_quant_group(
-            tokens, num_experts, top_k, intermediate,
-            shared_present ? shared_intermediate : 0, hidden_size,
-            shared_present, has_shared_gate_weight, &group_plan);
+        bool use_grouped = false;
+        bool use_fused = false;
+        if (fp4_fused_ok &&
+            plan_moe_quant_fused_group(
+                tokens, num_experts, top_k, intermediate,
+                shared_present ? shared_intermediate : 0, hidden_size,
+                shared_present, has_shared_gate_weight, shared_nvfp4,
+                &group_plan) &&
+            group_plan.chunk_tokens > 128) {
+            use_grouped = true;
+            use_fused = true;
+        }
+        if (!use_grouped) {
+            use_grouped = plan_moe_quant_group(
+                tokens, num_experts, top_k, intermediate,
+                shared_present ? shared_intermediate : 0, hidden_size,
+                shared_present, has_shared_gate_weight, &group_plan);
+        }
         uint64_t blocks = 0;
         uint64_t mid_cells = 0;
         uint64_t partial_cells = 0;
@@ -1500,12 +1773,27 @@ KestrelStatus api_moe_forward_cached(
             blocks = group_plan.chunk_tokens;
             mid_cells = group_plan.mid_cells;
             partial_cells = group_plan.partial_cells;
-            if (partial_cells >
-                std::numeric_limits<uint64_t>::max() -
-                    group_plan.shared_scale_cells) {
-                return KESTREL_ERR_OUT_OF_MEMORY;
+            if (use_fused) {
+                /* Fused FP4 down stores per-key partials as IEEE half; the
+                 * shared-scale floats follow the half buffer. */
+                if ((partial_cells & 1ull) != 0) {
+                    return KESTREL_ERR_INTERNAL;
+                }
+                const uint64_t half_cells = partial_cells / 2;
+                if (half_cells >
+                    std::numeric_limits<uint64_t>::max() -
+                        group_plan.shared_scale_cells) {
+                    return KESTREL_ERR_OUT_OF_MEMORY;
+                }
+                acc_cells = half_cells + group_plan.shared_scale_cells;
+            } else {
+                if (partial_cells >
+                    std::numeric_limits<uint64_t>::max() -
+                        group_plan.shared_scale_cells) {
+                    return KESTREL_ERR_OUT_OF_MEMORY;
+                }
+                acc_cells = partial_cells + group_plan.shared_scale_cells;
             }
-            acc_cells = partial_cells + group_plan.shared_scale_cells;
         } else {
             uint64_t mid_per_token = 0;
             uint64_t partial_per_token = 0;
@@ -1572,15 +1860,31 @@ KestrelStatus api_moe_forward_cached(
             region_offset += bytes;
             return true;
         };
+        const bool use_fp4 = use_fused;
+        const bool track_missing =
+            !use_grouped && tokens <= kMoeQuantParallelMaxTokens &&
+            hidden_size >= top_k;
+        const uint64_t missing_mask_bytes = track_missing ? tokens * top_k : 0;
         size_t offset = 0;
         size_t mid_offset = 0;
         size_t acc_offset = 0;
         size_t meta_offset = 0;
+        size_t fp4_offset = 0;
+        size_t missing_mask_offset = 0;
+        const uint64_t fp4_bytes = use_fused
+            ? fp4_moe_fused_scratch_bytes(blocks, slots, hidden_size,
+                                          max_intermediate)
+            : 0;
         if (!add_region(offset, mid_cells, sizeof(float), 16, &mid_offset) ||
             !add_region(offset, acc_cells, sizeof(float), 16, &acc_offset) ||
             (use_grouped &&
              !add_region(offset, group_plan.meta_cells, sizeof(uint32_t),
-                         alignof(uint32_t), &meta_offset))) {
+                         alignof(uint32_t), &meta_offset)) ||
+            (use_fp4 &&
+             !add_region(offset, fp4_bytes, 1, 16, &fp4_offset)) ||
+            (track_missing &&
+             !add_region(offset, missing_mask_bytes, 1, 16,
+                         &missing_mask_offset))) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         ExpertPoolKernelDesc pool_desc{};
@@ -1621,6 +1925,270 @@ KestrelStatus api_moe_forward_cached(
             use_grouped
                 ? reinterpret_cast<uint32_t*>(base + meta_offset)
                 : nullptr,
+            use_fp4 ? reinterpret_cast<void*>(base + fp4_offset) : nullptr,
+            use_fused ? 1 : 0,
+            track_missing
+                ? reinterpret_cast<uint8_t*>(base + missing_mask_offset)
+                : nullptr,
+            stream->cuda_stream);
+    });
+}
+
+
+KestrelStatus api_moe_forward_cached_resume(
+    KestrelContext* context,
+    KestrelStream* stream,
+    const KestrelMoeForwardCachedArgs* args) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context_stream(context, stream);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (args == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->struct_size < sizeof(KestrelMoeForwardCachedArgs)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->flags != 0 || args->reserved0 != 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->num_experts == 0 || args->top_k == 0 ||
+            args->top_k > args->num_experts ||
+            args->moe_intermediate_size == 0 || args->hidden_size == 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        ViewRef hidden;
+        ViewRef out;
+        ViewRef selected_idx;
+        ViewRef selected_prob;
+        ViewRef expert_slots;
+        status = parse_required_view(context, args->hidden, &hidden);
+        if (status != KESTREL_OK) return status;
+        status = parse_required_view(context, args->out, &out);
+        if (status != KESTREL_OK) return status;
+        status = parse_required_view(context, args->selected_idx, &selected_idx);
+        if (status != KESTREL_OK) return status;
+        status = parse_required_view(context, args->selected_prob, &selected_prob);
+        if (status != KESTREL_OK) return status;
+        status = parse_required_view(context, args->expert_slots, &expert_slots);
+        if (status != KESTREL_OK) return status;
+        status = require_float_dtype(hidden);
+        if (status != KESTREL_OK) return status;
+        status = require_float_dtype(out);
+        if (status != KESTREL_OK) return status;
+        if (out.dtype != hidden.dtype) return KESTREL_ERR_INVALID_ARG;
+        status = require_dtype(selected_idx, KESTREL_DTYPE_UINT32);
+        if (status != KESTREL_OK) return status;
+        status = require_dtype(selected_prob, KESTREL_DTYPE_F32);
+        if (status != KESTREL_OK) return status;
+        status = require_dtype(expert_slots, KESTREL_DTYPE_UINT32);
+        if (status != KESTREL_OK) return status;
+        if (hidden.rank != 2 || out.rank != 2) return KESTREL_ERR_INVALID_ARG;
+        const uint64_t tokens = hidden.shape[0];
+        const uint64_t hidden_size = args->hidden_size;
+        const uint64_t top_k = args->top_k;
+        const uint64_t num_experts = args->num_experts;
+        const uint64_t intermediate = args->moe_intermediate_size;
+        if (expect_shape(hidden, {tokens, hidden_size}) != KESTREL_OK ||
+            expect_shape(out, {tokens, hidden_size}) != KESTREL_OK ||
+            expect_shape(selected_idx, {tokens, top_k}) != KESTREL_OK ||
+            expect_shape(selected_prob, {tokens, top_k}) != KESTREL_OK ||
+            expect_shape(expert_slots, {num_experts}) != KESTREL_OK) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        ViewRef* views[] = {&hidden, &out, &selected_idx, &selected_prob,
+                            &expert_slots};
+        for (size_t left = 0; left < 5; ++left) {
+            for (size_t right = left + 1; right < 5; ++right) {
+                if (overlaps(*views[left], *views[right])) {
+                    return KESTREL_ERR_INVALID_ARG;
+                }
+            }
+        }
+        const bool shared_present =
+            args->shared_gate_up != nullptr || args->shared_down != nullptr;
+        if ((args->shared_gate_up != nullptr) !=
+            (args->shared_down != nullptr)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->shared_gate_weight != nullptr && !shared_present) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        WeightDesc shared_gate_up_desc{};
+        WeightDesc shared_down_desc{};
+        WeightDesc shared_gate_weight_desc{};
+        const bool has_shared_gate_weight =
+            args->shared_gate_weight != nullptr;
+        uint64_t shared_intermediate = 0;
+        if (shared_present) {
+            if (args->shared_intermediate_size == 0) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+            shared_intermediate = args->shared_intermediate_size;
+            uint64_t two_shared = 0;
+            status = checked_mul_u64(shared_intermediate, 2, &two_shared);
+            if (status != KESTREL_OK) return status;
+            WeightRef shared_gate_up;
+            status = parse_weight_ref(context, args->shared_gate_up,
+                                      &shared_gate_up);
+            if (status != KESTREL_OK) return status;
+            if (expect_weight_shape(shared_gate_up, two_shared, hidden_size) !=
+                KESTREL_OK) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+            WeightRef shared_down;
+            status = parse_weight_ref(context, args->shared_down,
+                                      &shared_down);
+            if (status != KESTREL_OK) return status;
+            if (expect_weight_shape(shared_down, hidden_size,
+                                    shared_intermediate) != KESTREL_OK) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+            shared_gate_up_desc = weight_desc_from_ref(shared_gate_up);
+            shared_down_desc = weight_desc_from_ref(shared_down);
+            if (has_shared_gate_weight) {
+                WeightRef shared_gate_weight;
+                status = parse_weight_ref(context, args->shared_gate_weight,
+                                          &shared_gate_weight);
+                if (status != KESTREL_OK) return status;
+                if (expect_weight_shape(shared_gate_weight, 1, hidden_size) !=
+                    KESTREL_OK) {
+                    return KESTREL_ERR_INVALID_ARG;
+                }
+                shared_gate_weight_desc =
+                    weight_desc_from_ref(shared_gate_weight);
+            }
+        }
+        if (args->pool == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        status = validate_context_expert_pool(context, args->pool);
+        if (status != KESTREL_OK) return status;
+        const KestrelExpertPool* pool = args->pool;
+        uint64_t two_intermediate = 0;
+        status = checked_mul_u64(intermediate, 2, &two_intermediate);
+        if (status != KESTREL_OK) return status;
+        if (pool->gate_up_rows != two_intermediate ||
+            pool->gate_up_cols != hidden_size ||
+            pool->down_rows != hidden_size ||
+            pool->down_cols != intermediate) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (pool->quant_kind == KESTREL_QUANT_NVFP4 &&
+            (pool->group_size != 16 ||
+             (pool->max_slots > 0 &&
+              (pool->gate_up_global_scales == nullptr ||
+               pool->down_global_scales == nullptr)))) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (tokens == 0) {
+            return KESTREL_OK;
+        }
+        if (pool->max_slots == 0 && !shared_present) {
+            return KESTREL_ERR_UNSUPPORTED;
+        }
+        if (hidden.dtype != KESTREL_DTYPE_BF16 ||
+            tokens > kMoeQuantParallelMaxTokens || hidden_size < top_k) {
+            return KESTREL_ERR_UNSUPPORTED;
+        }
+        const uint64_t max_intermediate =
+            shared_present && shared_intermediate > intermediate
+                ? shared_intermediate
+                : intermediate;
+        const uint64_t slots = top_k + (shared_present ? 1 : 0);
+        uint64_t mid_per_token = 0;
+        uint64_t partial_per_token = 0;
+        status = checked_mul_u64(slots, max_intermediate, &mid_per_token);
+        if (status != KESTREL_OK) return status;
+        status = checked_mul_u64(slots, hidden_size, &partial_per_token);
+        if (status != KESTREL_OK) return status;
+        if (partial_per_token >= std::numeric_limits<uint64_t>::max() ||
+            mid_per_token >
+                std::numeric_limits<uint64_t>::max() - partial_per_token - 1) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        const uint64_t per_token_cells =
+            mid_per_token + partial_per_token + 1;
+        uint64_t per_token_bytes = 0;
+        status = checked_mul_u64(per_token_cells, sizeof(float),
+                                 &per_token_bytes);
+        if (status != KESTREL_OK) return status;
+        uint64_t max_chunk_tokens =
+            kCachedMoeWorkspaceBudgetBytes / per_token_bytes;
+        if (max_chunk_tokens == 0) max_chunk_tokens = 1;
+        if (max_chunk_tokens < tokens) {
+            return KESTREL_ERR_UNSUPPORTED;
+        }
+        uint64_t mid_cells = 0;
+        uint64_t partial_cells = 0;
+        uint64_t acc_cells = 0;
+        status = checked_mul_u64(tokens, mid_per_token, &mid_cells);
+        if (status != KESTREL_OK) return status;
+        status = checked_mul_u64(tokens, partial_per_token, &partial_cells);
+        if (status != KESTREL_OK) return status;
+        acc_cells = partial_cells + tokens;
+        uint64_t mid_bytes_u64 = 0;
+        uint64_t acc_bytes_u64 = 0;
+        status = checked_mul_u64(mid_cells, sizeof(float), &mid_bytes_u64);
+        if (status != KESTREL_OK) return status;
+        status = checked_mul_u64(acc_cells, sizeof(float), &acc_bytes_u64);
+        if (status != KESTREL_OK) return status;
+        if (mid_bytes_u64 >
+                static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+            acc_bytes_u64 >
+                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        const size_t mid_offset = 0;
+        const size_t acc_offset =
+            align_up(static_cast<size_t>(mid_bytes_u64), 16);
+        const size_t mask_offset =
+            align_up(acc_offset + static_cast<size_t>(acc_bytes_u64), 16);
+        const uint64_t missing_mask_bytes = tokens * top_k;
+        if (missing_mask_bytes >
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max()) -
+                mask_offset) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        const size_t total_bytes =
+            mask_offset + static_cast<size_t>(missing_mask_bytes);
+        ExpertPoolKernelDesc pool_desc{};
+        pool_desc.gate_up_data =
+            static_cast<const uint8_t*>(pool->gate_up_data);
+        pool_desc.gate_up_scales =
+            static_cast<const uint8_t*>(pool->gate_up_scales);
+        pool_desc.down_data = static_cast<const uint8_t*>(pool->down_data);
+        pool_desc.down_scales =
+            static_cast<const uint8_t*>(pool->down_scales);
+        pool_desc.gate_up_data_bytes = pool->gate_up_data_bytes;
+        pool_desc.gate_up_scale_bytes = pool->gate_up_scale_bytes;
+        pool_desc.down_data_bytes = pool->down_data_bytes;
+        pool_desc.down_scale_bytes = pool->down_scale_bytes;
+        pool_desc.max_slots = pool->max_slots;
+        pool_desc.quant_kind = pool->quant_kind;
+        pool_desc.group_size = pool->group_size;
+        pool_desc.gate_up_global_scales = pool->gate_up_global_scales;
+        pool_desc.down_global_scales = pool->down_global_scales;
+        std::unique_lock<std::mutex> lock(stream->mutex);
+        void* workspace = nullptr;
+        status = ensure_workspace_locked(stream, total_bytes, &workspace);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        auto* base = static_cast<uint8_t*>(workspace);
+        return launch_moe_forward_resume(
+            hidden.data, out.data,
+            reinterpret_cast<const uint32_t*>(selected_idx.data),
+            reinterpret_cast<const float*>(selected_prob.data),
+            reinterpret_cast<const uint32_t*>(expert_slots.data), pool_desc,
+            shared_gate_up_desc, shared_down_desc, shared_gate_weight_desc,
+            shared_present ? 1 : 0, has_shared_gate_weight ? 1 : 0,
+            hidden.dtype, tokens, num_experts, top_k, intermediate,
+            shared_intermediate, hidden_size, max_intermediate,
+            reinterpret_cast<float*>(base + mid_offset),
+            reinterpret_cast<float*>(base + acc_offset),
+            reinterpret_cast<const uint8_t*>(base + mask_offset),
             stream->cuda_stream);
     });
 }

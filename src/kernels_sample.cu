@@ -8,7 +8,7 @@ namespace kestrel_nvidia {
 
 namespace {
 
-constexpr unsigned kSampleBlockThreads = 256;
+constexpr unsigned kSampleBlockThreads = 1024;
 constexpr unsigned kSampleWarps = kSampleBlockThreads / 32;
 constexpr uint32_t kInvalidToken = 0xFFFFFFFFu;
 
@@ -16,11 +16,16 @@ struct SampleShared {
     uint32_t hist[256];
     float warp_hist[kSampleWarps][256];
     float whist[256];
-    double seg_sum[kSampleBlockThreads];
-    double seg_prefix[kSampleBlockThreads];
-    uint32_t seg_last[kSampleBlockThreads];
-    float best_val[kSampleBlockThreads];
-    uint32_t best_idx[kSampleBlockThreads];
+    union {
+        struct {
+            double seg_end[kSampleBlockThreads];
+            uint32_t seg_last[kSampleBlockThreads];
+        } seg;
+        struct {
+            float best_val[kSampleBlockThreads];
+            uint32_t best_idx[kSampleBlockThreads];
+        } greedy;
+    } u;
     float reduce_f[32];
     uint32_t chosen_bucket;
     uint32_t chosen_count;
@@ -155,25 +160,25 @@ __device__ __forceinline__ uint32_t greedy_row_block(const T* row,
             }
         }
     }
-    s->best_val[tid] = best_value;
-    s->best_idx[tid] = best_index;
+    s->u.greedy.best_val[tid] = best_value;
+    s->u.greedy.best_idx[tid] = best_index;
     __syncthreads();
     for (unsigned stride = threads >> 1; stride > 0u; stride >>= 1) {
         if (tid < stride) {
-            const uint32_t left_index = s->best_idx[tid];
-            const float left_value = s->best_val[tid];
-            const uint32_t right_index = s->best_idx[tid + stride];
-            const float right_value = s->best_val[tid + stride];
+            const uint32_t left_index = s->u.greedy.best_idx[tid];
+            const float left_value = s->u.greedy.best_val[tid];
+            const uint32_t right_index = s->u.greedy.best_idx[tid + stride];
+            const float right_value = s->u.greedy.best_val[tid + stride];
             if (right_index != kInvalidToken &&
                 (left_index == kInvalidToken || right_value > left_value ||
                  (right_value == left_value && right_index < left_index))) {
-                s->best_idx[tid] = right_index;
-                s->best_val[tid] = right_value;
+                s->u.greedy.best_idx[tid] = right_index;
+                s->u.greedy.best_val[tid] = right_value;
             }
         }
         __syncthreads();
     }
-    const uint32_t top_index = s->best_idx[0];
+    const uint32_t top_index = s->u.greedy.best_idx[0];
     return top_index == kInvalidToken ? 0u : top_index;
 }
 
@@ -196,16 +201,18 @@ __device__ __forceinline__ uint32_t sample_row_block(
     const unsigned warp = tid >> 5;
     const unsigned threads = blockDim.x;
 
-    /* Pass 1: store raw logits in workspace weights (NaN mapped to -inf) and
-     * find the maximum logit. */
+    /* Pass 1: cache raw logits in workspace weights and find the maximum
+     * logit. Caching raw logits lets pass 2 avoid re-reading the logits row
+     * while preserving NaN handling. */
     float local_max = -INFINITY;
     for (uint64_t base = 0; base < vocab; base += threads) {
         const uint64_t i = base + tid;
         if (i < vocab) {
             const float logit = to_float(row[i]);
-            const float valid = isnan(logit) ? -INFINITY : logit;
-            weights[i] = valid;
-            local_max = fmaxf(local_max, valid);
+            weights[i] = logit;
+            if (!isnan(logit)) {
+                local_max = fmaxf(local_max, logit);
+            }
         }
     }
     const float max_logit =
@@ -217,15 +224,17 @@ __device__ __forceinline__ uint32_t sample_row_block(
         for (uint64_t base = 0; base < vocab; base += threads) {
             const uint64_t i = base + tid;
             if (i < vocab) {
-                weights[i] = (weights[i] == INFINITY) ? 1.0f : 0.0f;
+                const float raw_logit = weights[i];
+                weights[i] =
+                    (!isnan(raw_logit) && raw_logit == INFINITY) ? 1.0f : 0.0f;
             }
         }
     } else if (isinf(max_logit) && max_logit < 0.0f) {
         for (uint64_t base = 0; base < vocab; base += threads) {
             const uint64_t i = base + tid;
             if (i < vocab) {
-                const float logit = to_float(row[i]);
-                weights[i] = isnan(logit) ? 0.0f : 1.0f;
+                const float raw_logit = weights[i];
+                weights[i] = isnan(raw_logit) ? 0.0f : 1.0f;
             }
         }
     } else {
@@ -233,8 +242,8 @@ __device__ __forceinline__ uint32_t sample_row_block(
         for (uint64_t base = 0; base < vocab; base += threads) {
             const uint64_t i = base + tid;
             if (i < vocab) {
-                const float raw_logit = to_float(row[i]);
-                const float logit = weights[i];
+                const float raw_logit = weights[i];
+                const float logit = isnan(raw_logit) ? -INFINITY : raw_logit;
                 const bool is_max = (logit == max_logit);
                 const float weight = is_max
                     ? 1.0f
@@ -509,18 +518,20 @@ __device__ __forceinline__ uint32_t sample_row_block(
             local_last = static_cast<uint32_t>(i);
         }
     }
-    s->seg_sum[tid] = local_kept;
-    s->seg_last[tid] = local_last;
+    s->u.seg.seg_end[tid] = local_kept;
+    s->u.seg.seg_last[tid] = local_last;
+    /* Store per-segment end offsets in a second reduction pass by thread 0
+     * after exchanging the local sums through the workspace-free array. */
     __syncthreads();
     if (tid == 0u) {
         double running = 0.0;
         uint32_t fallback = 0u;
         bool any_kept = false;
         for (unsigned segment = 0; segment < threads; ++segment) {
-            s->seg_prefix[segment] = running;
-            running += s->seg_sum[segment];
-            if (s->seg_last[segment] != kInvalidToken) {
-                fallback = s->seg_last[segment];
+            running += s->u.seg.seg_end[segment];
+            s->u.seg.seg_end[segment] = running;
+            if (s->u.seg.seg_last[segment] != kInvalidToken) {
+                fallback = s->u.seg.seg_last[segment];
                 any_kept = true;
             }
         }
@@ -532,8 +543,7 @@ __device__ __forceinline__ uint32_t sample_row_block(
         int target_segment = -1;
         if (running > 0.0 && isfinite(running)) {
             for (unsigned segment = 0; segment < threads; ++segment) {
-                if (s->seg_prefix[segment] + s->seg_sum[segment] >
-                    threshold) {
+                if (s->u.seg.seg_end[segment] > threshold) {
                     target_segment = static_cast<int>(segment);
                     break;
                 }
@@ -553,7 +563,9 @@ __device__ __forceinline__ uint32_t sample_row_block(
                 (vocab * static_cast<uint64_t>(segment)) / threads_u;
             const uint64_t end =
                 (vocab * static_cast<uint64_t>(segment + 1u)) / threads_u;
-            double prefix = s->seg_prefix[segment];
+            double prefix = segment == 0u
+                                ? 0.0
+                                : s->u.seg.seg_end[segment - 1u];
             const double threshold = s->threshold;
             uint32_t chosen = s->chosen;
             for (uint64_t i = start; i < end; ++i) {

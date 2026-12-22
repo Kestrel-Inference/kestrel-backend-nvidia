@@ -12,6 +12,37 @@
 
 namespace kestrel_nvidia {
 
+namespace {
+
+bool hc_ops_device_supports_mma() {
+    static thread_local int cached = -1;
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                               device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    cached = (major >= 8) ? 1 : 0;
+    return cached != 0;
+}
+
+bool hc_ops_fast_weight_kind(uint32_t kind) {
+    return kind == KESTREL_QUANT_PER_CHANNEL ||
+           kind == KESTREL_QUANT_BLOCK_SCALED;
+}
+
+}  // namespace
+
 KestrelStatus api_hyper_connection_pre(
     KestrelContext* context,
     KestrelStream* stream,
@@ -21,6 +52,8 @@ KestrelStatus api_hyper_connection_pre(
         if (status != KESTREL_OK) {
             return status;
         }
+        const uint64_t my_seq =
+            stream->api_seq.load(std::memory_order_relaxed);
         if (args == nullptr) {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -144,7 +177,52 @@ KestrelStatus api_hyper_connection_pre(
         if (hn_floats > (std::numeric_limits<uint64_t>::max() - low_floats) / 2) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
-        const uint64_t workspace_floats = hn_floats * 2 + low_floats;
+        uint64_t workspace_floats = hn_floats * 2 + low_floats;
+        const bool fast_dtype = (input.dtype == KESTREL_DTYPE_F16 ||
+                                 input.dtype == KESTREL_DTYPE_BF16);
+        const bool fast_shape =
+            hc == 4 && hidden == 2048 && lowrank == 256;
+        const bool fast_kinds =
+            hc_ops_fast_weight_kind(down.kind) &&
+            up.kind == down.kind &&
+            (!has_inject_weight ||
+             (inject_weight.kind == down.kind &&
+              inject_weight.qdata != nullptr)) &&
+            down.qdata != nullptr && up.qdata != nullptr;
+        if (fast_dtype && fast_shape && fast_kinds &&
+            (tokens == 1 || hc_ops_device_supports_mma())) {
+            uint64_t fast_floats = 0;
+            if (tokens == 1) {
+                fast_floats = 260ull;
+            } else if (tokens <= 8) {
+                status = checked_mul_u64(tokens, 5392ull, &fast_floats);
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+            } else if (tokens <= 511) {
+                status = checked_mul_u64(tokens, 260ull, &fast_floats);
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+            } else {
+                uint64_t base = 0;
+                status = checked_mul_u64(tokens, 260ull, &base);
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+                if (base > std::numeric_limits<uint64_t>::max() - 63ull) {
+                    return KESTREL_ERR_OUT_OF_MEMORY;
+                }
+                const uint64_t woff = (base + 63ull) & ~63ull;
+                constexpr uint64_t kFastFixedFloats = 2113536ull;
+                if (woff >
+                    std::numeric_limits<uint64_t>::max() - kFastFixedFloats) {
+                    return KESTREL_ERR_OUT_OF_MEMORY;
+                }
+                fast_floats = woff + kFastFixedFloats;
+            }
+            workspace_floats = fast_floats;
+        }
         if (workspace_floats >
             std::numeric_limits<size_t>::max() / sizeof(float)) {
             return KESTREL_ERR_OUT_OF_MEMORY;
@@ -157,6 +235,18 @@ KestrelStatus api_hyper_connection_pre(
         if (status != KESTREL_OK) {
             return status;
         }
+        bool stats_cached = false;
+        if (fast_dtype && fast_shape && fast_kinds && tokens >= 512 &&
+            hc_ops_device_supports_mma()) {
+            stats_cached =
+                stream->hc_stats_valid &&
+                stream->hc_stats_workspace == workspace &&
+                stream->hc_stats_input == input.data &&
+                stream->hc_stats_tokens == tokens &&
+                stream->hc_stats_dtype == input.dtype &&
+                my_seq == stream->hc_stats_seq + 1;
+        }
+        stream->hc_stats_valid = false;
         return launch_hc_pre(
             input.data, norm_weight.data, weight_desc_from_ref(down),
             weight_desc_from_ref(up),
@@ -166,7 +256,8 @@ KestrelStatus api_hyper_connection_pre(
             inject_out_opt.has_value ? inject_out_opt.view.data : nullptr,
             input.dtype, tokens, hc, hidden, lowrank, args->eps,
             static_cast<float*>(workspace),
-            static_cast<size_t>(workspace_floats), stream->cuda_stream);
+            static_cast<size_t>(workspace_floats), stats_cached ? 1 : 0,
+            stream->cuda_stream);
     });
 }
 
@@ -179,6 +270,8 @@ KestrelStatus api_hyper_connection_post(
         if (status != KESTREL_OK) {
             return status;
         }
+        const uint64_t my_seq =
+            stream->api_seq.load(std::memory_order_relaxed);
         if (args == nullptr) {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -251,9 +344,59 @@ KestrelStatus api_hyper_connection_post(
         if (tokens == 0) {
             return KESTREL_OK;
         }
-        return launch_hc_post(residual.data, block_out.data, inject_w.data,
-                              out.data, residual.dtype, tokens, hc, hidden,
-                              stream->cuda_stream);
+        const bool post_fast_stats =
+            (residual.dtype == KESTREL_DTYPE_F16 ||
+             residual.dtype == KESTREL_DTYPE_BF16) &&
+            hc == 4 && hidden == 2048 && tokens >= 512 &&
+            tokens <= 0x7FFFFFFFull &&
+            (reinterpret_cast<uintptr_t>(residual.data) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(block_out.data) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(out.data) & 15u) == 0;
+        if (!post_fast_stats) {
+            return launch_hc_post(residual.data, block_out.data, inject_w.data,
+                                  out.data, residual.dtype, tokens, hc, hidden,
+                                  stream->cuda_stream, nullptr);
+        }
+        uint64_t base = 0;
+        status = checked_mul_u64(tokens, 260ull, &base);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (base > std::numeric_limits<uint64_t>::max() - 63ull) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        const uint64_t woff = (base + 63ull) & ~63ull;
+        constexpr uint64_t kFastFixedFloats = 2113536ull;
+        if (woff > std::numeric_limits<uint64_t>::max() - kFastFixedFloats) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        const uint64_t wf = woff + kFastFixedFloats;
+        if (wf > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        std::unique_lock<std::mutex> lock(stream->mutex);
+        void* workspace = nullptr;
+        status = ensure_workspace_locked(
+            stream, static_cast<size_t>(wf) * sizeof(float), &workspace);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        double* stats = reinterpret_cast<double*>(
+            static_cast<float*>(workspace) + tokens * 132ull);
+        status = launch_hc_post(residual.data, block_out.data, inject_w.data,
+                                out.data, residual.dtype, tokens, hc, hidden,
+                                stream->cuda_stream, stats);
+        if (status == KESTREL_OK) {
+            stream->hc_stats_valid = true;
+            stream->hc_stats_seq = my_seq;
+            stream->hc_stats_input = out.data;
+            stream->hc_stats_workspace = workspace;
+            stream->hc_stats_tokens = tokens;
+            stream->hc_stats_dtype = residual.dtype;
+        } else {
+            stream->hc_stats_valid = false;
+        }
+        return status;
     });
 }
 

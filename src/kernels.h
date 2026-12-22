@@ -15,6 +15,12 @@ namespace kestrel_nvidia {
  * token kernel. */
 constexpr uint64_t kMoeQuantParallelMaxTokens = 64;
 constexpr uint64_t kMoeQuantGroupWorkspaceBudgetBytes = 64ull * 1024 * 1024;
+/* Budget for the fused-mid FP4 grouped prefill layout. Eliminating the FP32
+ * routed mid workspace cuts per-token workspace from ~92 KB to ~81 KB so a
+ * 320 MiB budget fits full 4096-token chunks (Qwen4 geometry uses ~315 MiB);
+ * larger models compute their chunk from their own per-token size. */
+constexpr uint64_t kMoeQuantGroupFusedWorkspaceBudgetBytes =
+    336ull * 1024 * 1024;
 constexpr uint64_t kMoeQuantGroupMinChunkTokens = 32;
 
 /* Device-derived dynamic shared-memory opt-in helpers shared by host ops
@@ -340,6 +346,165 @@ inline bool plan_moe_quant_group(uint64_t tokens,
     return true;
 }
 
+/* Number of hidden-column segments used to reuse one partial workspace
+ * buffer across the fused FP4 down+reduce phase. Larger chunks amortise
+ * weight loads; segments keep each down segment a multiple of the 128-column
+ * full-A kernel tile. */
+inline uint64_t moe_fused_hidden_segments(uint64_t hidden_size) {
+    if (hidden_size != 0 && (hidden_size % 512ull) == 0) {
+        return 4;
+    }
+    if (hidden_size != 0 && (hidden_size % 256ull) == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+/* Plans the fused-mid FP4 grouped prefill layout. Routed mid rows and, when
+ * `shared_fp4` is true, shared-expert mid rows are stored as quantized FP4
+ * buffers (codes/scales/globals plus transient group maxima) instead of FP32
+ * rows. A non-NVFP4 shared expert (shared_fp4 false) keeps a small
+ * [chunk, max_intermediate] FP32 mid buffer, so `mid_cells` is chunk *
+ * max_intermediate only in that mixed case and zero otherwise. Uses
+ * kMoeQuantGroupFusedWorkspaceBudgetBytes and the same meta layout as
+ * plan_moe_quant_group. */
+inline bool plan_moe_quant_fused_group(uint64_t tokens,
+                                       uint64_t num_experts,
+                                       uint64_t top_k,
+                                       uint64_t intermediate,
+                                       uint64_t shared_intermediate,
+                                       uint64_t hidden_size,
+                                       bool has_shared,
+                                       bool has_shared_gate_weight,
+                                       bool shared_fp4,
+                                       MoeQuantGroupPlan* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = MoeQuantGroupPlan{};
+    if (tokens <= kMoeQuantParallelMaxTokens || num_experts == 0 ||
+        top_k == 0 || hidden_size == 0 || intermediate == 0) {
+        return false;
+    }
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const bool shared_gate = has_shared && has_shared_gate_weight;
+    const uint64_t groups = num_experts + (has_shared ? 1ull : 0ull);
+    const uint64_t slots = top_k + (has_shared ? 1ull : 0ull);
+    if (groups < num_experts || slots < top_k || slots > 0xFFFFFFFFull ||
+        groups > 0x7FFFFFFFull) {
+        return false;
+    }
+    const uint64_t max_intermediate =
+        (has_shared && shared_intermediate > intermediate)
+            ? shared_intermediate
+            : intermediate;
+    if (max_intermediate == 0 || (hidden_size % 16) != 0 ||
+        (max_intermediate % 16) != 0) {
+        return false;
+    }
+    /* The fused FP4 layout stores routed/shared down partials as IEEE half,
+     * so it requires the shared expert to be NVFP4 as well. A non-NVFP4
+     * shared expert falls back to the exact non-fused grouped path. */
+    if (has_shared && !shared_fp4) {
+        return false;
+    }
+    const uint64_t mid_per_token = 0ull;
+    const uint64_t hidden_segments = moe_fused_hidden_segments(hidden_size);
+    if (hidden_segments == 0 || (hidden_size % hidden_segments) != 0) {
+        return false;
+    }
+    const uint64_t segment_hidden = hidden_size / hidden_segments;
+    if ((segment_hidden % 128ull) != 0 ||
+        slots > max_u64 / segment_hidden ||
+        slots > max_u64 / max_intermediate) {
+        return false;
+    }
+    const uint64_t partial_per_token = slots * segment_hidden;
+    if (partial_per_token > max_u64 / sizeof(uint16_t)) {
+        return false;
+    }
+    uint64_t bytes_per_token = partial_per_token * sizeof(uint16_t);
+    if (shared_gate) {
+        if (bytes_per_token > max_u64 - sizeof(float)) {
+            return false;
+        }
+        bytes_per_token += sizeof(float);
+    }
+    /* Fused FP4 hidden + routed mid + group-max bytes per token. */
+    const uint64_t hidden_fp4_per_token =
+        hidden_size / 2 + hidden_size / 16 + sizeof(float);
+    const uint64_t mid_row_fp4 =
+        max_intermediate / 2 + max_intermediate / 16 + sizeof(float) +
+        (max_intermediate / 16) * sizeof(float);
+    if (slots > max_u64 / mid_row_fp4) {
+        return false;
+    }
+    const uint64_t mid_fp4_per_token = slots * mid_row_fp4;
+    if (hidden_fp4_per_token > max_u64 - mid_fp4_per_token) {
+        return false;
+    }
+    const uint64_t fp4_per_token = hidden_fp4_per_token + mid_fp4_per_token;
+    if (bytes_per_token > max_u64 - fp4_per_token) {
+        return false;
+    }
+    bytes_per_token += fp4_per_token;
+    if (slots > max_u64 / sizeof(uint32_t)) {
+        return false;
+    }
+    const uint64_t meta_per_token = slots * sizeof(uint32_t);
+    if (bytes_per_token > max_u64 - meta_per_token) {
+        return false;
+    }
+    bytes_per_token += meta_per_token;
+    if (groups > (max_u64 - 1) / 3) {
+        return false;
+    }
+    const uint64_t fixed_meta_cells = 3 * groups + 1;
+    if (fixed_meta_cells > max_u64 / sizeof(uint32_t)) {
+        return false;
+    }
+    /* Reserve alignment slack for the per-region padding in the workspace. */
+    const uint64_t fixed_meta_bytes = fixed_meta_cells * sizeof(uint32_t) + 512;
+    if (fixed_meta_bytes >= kMoeQuantGroupFusedWorkspaceBudgetBytes ||
+        bytes_per_token == 0) {
+        return false;
+    }
+    const uint64_t available =
+        kMoeQuantGroupFusedWorkspaceBudgetBytes - fixed_meta_bytes;
+    const uint64_t max_chunk = available / bytes_per_token;
+    if (max_chunk == 0) {
+        return false;
+    }
+    uint64_t chunk = tokens < max_chunk ? tokens : max_chunk;
+    if (tokens > max_chunk) {
+        /* Balance the last chunks so a tiny tail does not pay another full
+         * pass over all expert weights. */
+        const uint64_t chunks = (tokens + max_chunk - 1) / max_chunk;
+        const uint64_t balanced = (tokens + chunks - 1) / chunks;
+        if (balanced < chunk) {
+            chunk = balanced;
+        }
+    }
+    if (chunk < kMoeQuantGroupMinChunkTokens) {
+        return false;
+    }
+    if (slots > max_u64 / chunk || mid_per_token > max_u64 / chunk ||
+        partial_per_token > max_u64 / chunk) {
+        return false;
+    }
+    const uint64_t chunk_slots = chunk * slots;
+    if (chunk_slots > 0xFFFFFFFFull) {
+        return false;
+    }
+    out->groups = groups;
+    out->chunk_tokens = chunk;
+    out->mid_cells = chunk * mid_per_token;
+    out->partial_cells = chunk * partial_per_token;
+    out->shared_scale_cells = shared_gate ? chunk : 0;
+    out->meta_cells = fixed_meta_cells + chunk_slots;
+    return true;
+}
+
 KestrelStatus launch_convert_to_f32(const void* src,
                                    uint32_t src_dtype,
                                    float* dst,
@@ -526,6 +691,7 @@ KestrelStatus launch_hc_pre(const void* input,
                            float eps,
                            float* workspace,
                            size_t workspace_floats,
+                           int stats_cached,
                            cudaStream_t stream);
 KestrelStatus launch_hc_post(const void* residual,
                             const void* block_out,
@@ -535,7 +701,8 @@ KestrelStatus launch_hc_post(const void* residual,
                             uint64_t tokens,
                             uint64_t hc,
                             uint64_t hidden,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            double* stats_out);
 KestrelStatus launch_moe_forward(const void* hidden,
                                 void* out,
                                 const float* router,
@@ -625,7 +792,43 @@ KestrelStatus launch_moe_forward_cached(
     float* mid,
     float* acc,
     uint32_t* group_meta,
+    void* fp4_scratch,
+    int fp4_fused_mid,
+    uint8_t* missing_mask,
     cudaStream_t stream);
+/* Recomputes the routed-expert partials that were missing (UINT32_MAX or
+ * out-of-range expert slot) during the immediately preceding cached forward
+ * on the same stream, using the now-updated expert_slots, and re-runs the
+ * combine. missing_mask is the per-assignment mask written by that forward
+ * (1 = skipped then); mid/acc/shared_scale must point at the same workspace
+ * regions. Supports the small-batch BF16 MMA path used by decode. */
+KestrelStatus launch_moe_forward_resume(
+    const void* hidden,
+    void* out,
+    const uint32_t* selected_idx,
+    const float* selected_prob,
+    const uint32_t* expert_slots,
+    ExpertPoolKernelDesc pool,
+    WeightDesc shared_gate_up,
+    WeightDesc shared_down,
+    WeightDesc shared_gate_weight,
+    int has_shared,
+    int has_shared_gate_weight,
+    uint32_t dtype,
+    uint64_t tokens,
+    uint64_t num_experts,
+    uint64_t top_k,
+    uint64_t intermediate,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate,
+    float* mid,
+    float* acc,
+    const uint8_t* missing_mask,
+    cudaStream_t stream);
+/* True when this build/device can run the FP4 block-scaled MMA path and the
+ * BF16 MMA shared-expert path used by the fused-mid grouped layout. */
+bool moe_fused_fp4_available();
 /* Multi-token GDN prefill keeps conv_out for every token of the batch in
  * stream workspace. Larger batches fall back to the per-token launch path so
  * the dynamic workspace stays bounded. */
@@ -752,6 +955,18 @@ KestrelStatus launch_ple_forward_embedded(
     size_t workspace_floats,
     cudaStream_t stream);
 
+/* Whether the compact embedded fast path (19460 floats per token workspace)
+ * applies for these shapes and prepared weight kinds. */
+bool ple_fast_embedded_eligible(uint32_t dtype,
+                                uint64_t tokens,
+                                uint64_t hc,
+                                uint64_t hidden,
+                                uint64_t embed_dim,
+                                uint64_t ple_conv_kernel,
+                                uint64_t conv_dilation,
+                                WeightDesc key_weight,
+                                WeightDesc value_weight);
+
 /* QSA kernels (kernels_qsa.cu). QSA selection keeps per-query scores in
  * stream workspace and processes tokens in waves, so context length is not
  * bounded by dynamic shared memory (supports 1M-token contexts). */
@@ -811,6 +1026,29 @@ KestrelStatus launch_qsa_indexer_tail_pos(
     uint64_t kv_heads,
     uint64_t head_dim,
     uint64_t compress_ratio,
+    cudaStream_t stream);
+KestrelStatus launch_qsa_indexer_prep_decode(
+    const void* k_raw,
+    const void* k_norm,
+    const uint32_t* positions,
+    const float* cos_sin_cache,
+    const uint32_t* seq_slots,
+    const uint32_t* seq_lens,
+    const uint32_t* query_lens,
+    void* pooled_keys,
+    void* tail_keys,
+    uint32_t* tail_group_start_pos,
+    uint32_t dtype,
+    uint64_t tokens,
+    uint64_t max_groups,
+    uint64_t kv_heads,
+    uint64_t head_dim,
+    uint64_t compress_ratio,
+    uint64_t rotary_dim,
+    uint64_t max_positions,
+    uint64_t max_new_groups,
+    int interleaved,
+    float eps,
     cudaStream_t stream);
 KestrelStatus launch_qsa_indexer_select(
     const void* q,

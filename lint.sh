@@ -18,7 +18,7 @@ if [[ -z "$arch" ]]; then
   cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d '\r' | sed -n '1p')
   arch="sm_${cap/./}"
 fi
-[[ "$arch" =~ ^sm_[0-9]+$ ]] || { echo 'Set one KESTREL_NVIDIA_ARCH, e.g. sm_75' >&2; exit 2; }
+[[ "$arch" =~ ^sm_[0-9]+[a-z]?$ ]] || { echo 'Set one KESTREL_NVIDIA_ARCH, e.g. sm_75 or sm_120a' >&2; exit 2; }
 
 checks=(
   '-*' 'clang-analyzer-core.*' 'clang-analyzer-cplusplus.*'

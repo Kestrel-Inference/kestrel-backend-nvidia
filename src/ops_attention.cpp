@@ -1,6 +1,7 @@
 #include "api_functions.h"
 
 #include "kernels.h"
+#include "kernels_kv_int8.h"
 #include "validation.h"
 
 #include <cmath>
@@ -27,10 +28,12 @@ KestrelStatus run_attention(const KestrelContext* context,
     if (args->struct_size < sizeof(KestrelAttentionArgs)) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if ((args->flags & ~KESTREL_ATTENTION_FLAG_CAUSAL) != 0) {
+    if ((args->flags & ~KESTREL_ATTENTION_FLAG_SUPPORTED_MASK) != 0) {
         return KESTREL_ERR_UNSUPPORTED;
     }
     const bool causal = (args->flags & KESTREL_ATTENTION_FLAG_CAUSAL) != 0;
+    const bool inputs_prevalidated =
+        (args->flags & KESTREL_ATTENTION_FLAG_INPUTS_PREVALIDATED) != 0;
     ViewRef q;
     ViewRef k_cache;
     ViewRef v_cache;
@@ -64,15 +67,10 @@ KestrelStatus run_attention(const KestrelContext* context,
     if (args->q.buffer == args->out.buffer) {
         return KESTREL_ERR_INVALID_ARG;
     }
+    const bool quantized_cache =
+        k_cache.dtype == KESTREL_DTYPE_UINT8 ||
+        v_cache.dtype == KESTREL_DTYPE_UINT8;
     status = require_float_dtype(q);
-    if (status != KESTREL_OK) {
-        return status;
-    }
-    status = require_float_dtype(k_cache);
-    if (status != KESTREL_OK) {
-        return status;
-    }
-    status = require_float_dtype(v_cache);
     if (status != KESTREL_OK) {
         return status;
     }
@@ -80,9 +78,26 @@ KestrelStatus run_attention(const KestrelContext* context,
     if (status != KESTREL_OK) {
         return status;
     }
-    if (out.dtype != q.dtype || k_cache.dtype != q.dtype ||
-        v_cache.dtype != q.dtype) {
+    if (out.dtype != q.dtype) {
         return KESTREL_ERR_INVALID_ARG;
+    }
+    if (quantized_cache) {
+        if (k_cache.dtype != KESTREL_DTYPE_UINT8 ||
+            v_cache.dtype != KESTREL_DTYPE_UINT8) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+    } else {
+        status = require_float_dtype(k_cache);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        status = require_float_dtype(v_cache);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (k_cache.dtype != q.dtype || v_cache.dtype != q.dtype) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
     }
     if (q.rank != 3 || out.rank != 3 || k_cache.rank != 4 ||
         v_cache.rank != 4 || block_table.rank != 2 || seq_lens_view.rank != 1) {
@@ -129,6 +144,33 @@ KestrelStatus run_attention(const KestrelContext* context,
     }
     const uint64_t max_blocks = block_table.shape[1];
     const uint64_t num_blocks = k_cache.shape[0];
+    KvInt8LayoutInfo int8_layout{};
+    if (quantized_cache) {
+        if (!kv_int8_layout(nkv, hd, &int8_layout)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        uint64_t cache_rows = 0;
+        status = checked_mul_u64(num_blocks, block_size, &cache_rows);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        uint64_t cache_bytes = 0;
+        status = checked_mul_u64(cache_rows, int8_layout.token_bytes,
+                                 &cache_bytes);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (args->k_cache.buffer == nullptr ||
+            args->v_cache.buffer == nullptr ||
+            args->k_cache.byte_offset > args->k_cache.buffer->bytes ||
+            cache_bytes >
+                args->k_cache.buffer->bytes - args->k_cache.byte_offset ||
+            args->v_cache.byte_offset > args->v_cache.buffer->bytes ||
+            cache_bytes >
+                args->v_cache.buffer->bytes - args->v_cache.byte_offset) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+    }
     if (num_seqs > static_cast<uint64_t>(std::numeric_limits<size_t>::max() /
                                          sizeof(uint32_t))) {
         return KESTREL_ERR_OUT_OF_MEMORY;
@@ -153,7 +195,7 @@ KestrelStatus run_attention(const KestrelContext* context,
             return KESTREL_ERR_INVALID_ARG;
         }
     }
-    if (!is_stream_capturing(stream)) {
+    if (!is_stream_capturing(stream) && !inputs_prevalidated) {
         std::vector<uint32_t> seq_lens(static_cast<size_t>(num_seqs));
         status = download_async(stream, seq_lens.data(), seq_lens_view.data,
                                 static_cast<size_t>(num_seqs) *
@@ -243,6 +285,25 @@ KestrelStatus run_attention(const KestrelContext* context,
     const uint8_t* query_data = decode ? nullptr : query_view.data;
     if (num_tokens == 0) {
         return KESTREL_OK;
+    }
+    if (quantized_cache) {
+        if (decode) {
+            return launch_paged_attention_decode_int8(
+                q.data, k_cache.data, v_cache.data, out.data,
+                reinterpret_cast<const int32_t*>(block_table.data),
+                reinterpret_cast<const uint32_t*>(seq_lens_view.data), q.dtype,
+                num_tokens, max_blocks, num_blocks, nq, nkv, hd, block_size,
+                args->softmax_scale, args->sliding_window, causal ? 1 : 0,
+                stream->cuda_stream);
+        }
+        return launch_paged_attention_prefill_int8(
+            q.data, k_cache.data, v_cache.data, out.data,
+            reinterpret_cast<const int32_t*>(block_table.data),
+            reinterpret_cast<const uint32_t*>(seq_lens_view.data),
+            reinterpret_cast<const uint32_t*>(query_data), q.dtype, num_tokens,
+            num_seqs, max_blocks, num_blocks, nq, nkv, hd, block_size,
+            args->softmax_scale, args->sliding_window, causal ? 1 : 0,
+            stream->cuda_stream);
     }
     uint64_t pairs = 0;
     status = checked_mul_u64(num_tokens, nq, &pairs);

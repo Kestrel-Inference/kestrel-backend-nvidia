@@ -2,6 +2,7 @@
 
 #include "kernels_common.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -94,6 +95,126 @@ __global__ void rms_norm_kernel(const T* __restrict__ input,
     }
 }
 
+__device__ __forceinline__ float warp_reduce_sum_f32(float value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xFFFFFFFFu, value, offset);
+    }
+    return value;
+}
+
+/* Vectorized warp-per-row RMSNorm for hidden widths matching 32 lanes of
+ * VEC elements (128/256 for BF16/F16). Accumulates in FP32 (the standard
+ * attention norm precision) and keeps the row data in registers so each
+ * element is read and written exactly once. */
+template <typename T, int VEC>
+__global__ __launch_bounds__(256, 4) void rms_norm_warp_vec_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
+    uint64_t rows,
+    float eps) {
+    constexpr uint64_t kHidden = 32u * static_cast<uint64_t>(VEC);
+    constexpr float kInvHidden = 1.0f / static_cast<float>(kHidden);
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    float gamma[VEC];
+    load_vec_as_float<T, VEC>(weight + static_cast<size_t>(lane) * VEC,
+                              gamma);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * warps;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * warps + warp;
+         row < rows; row += stride) {
+        const size_t base =
+            static_cast<size_t>(row * kHidden) + static_cast<size_t>(lane) * VEC;
+        float x[VEC];
+        load_vec_as_float<T, VEC>(input + base, x);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+            sum = fmaf(x[i], x[i], sum);
+        }
+        sum = warp_reduce_sum_f32(sum);
+        float inv_local = 0.0f;
+        if (lane == 0) {
+            inv_local = 1.0f / sqrtf(sum * kInvHidden + eps);
+        }
+        const float inv_scale = __shfl_sync(0xFFFFFFFFu, inv_local, 0);
+        alignas(16) T tmp[VEC];
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+            store_float(tmp + i, x[i] * inv_scale * gamma[i]);
+        }
+        if constexpr (sizeof(T) * VEC == 16) {
+            *reinterpret_cast<uint4*>(out + base) =
+                *reinterpret_cast<const uint4*>(tmp);
+        } else if constexpr (sizeof(T) * VEC == 8) {
+            *reinterpret_cast<uint2*>(out + base) =
+                *reinterpret_cast<const uint2*>(tmp);
+        } else {
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                out[base + i] = tmp[i];
+            }
+        }
+    }
+}
+
+/* Generic warp-per-row FP32 RMSNorm for small hidden widths (<= 256). Each
+ * warp owns a row and processes at most eight 32-lane groups without shared
+ * memory barriers. */
+template <typename T>
+__global__ __launch_bounds__(256, 4) void rms_norm_warp_small_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
+    uint64_t rows,
+    uint64_t hidden,
+    float eps) {
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned groups = static_cast<unsigned>((hidden + 31u) >> 5);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * warps;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * warps + warp;
+         row < rows; row += stride) {
+        const size_t base = static_cast<size_t>(row * hidden);
+        float values[8];
+        float total = 0.0f;
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const uint64_t col = static_cast<uint64_t>(g) * 32u + lane;
+            float sum = 0.0f;
+            float value = 0.0f;
+            if (g < groups && col < hidden) {
+                value = to_float(input[base + col]);
+                sum = value * value;
+            }
+            values[g] = value;
+            sum = warp_reduce_sum_f32(sum);
+            if (lane == 0) {
+                total += sum;
+            }
+        }
+        float inv_local = 0.0f;
+        if (lane == 0) {
+            inv_local =
+                1.0f / sqrtf(total / static_cast<float>(hidden) + eps);
+        }
+        inv_local = __shfl_sync(0xFFFFFFFFu, inv_local, 0);
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const uint64_t col = static_cast<uint64_t>(g) * 32u + lane;
+            if (g < groups && col < hidden) {
+                const float gamma = to_float(weight[static_cast<size_t>(col)]);
+                store_float(out + base + col, values[g] * inv_local * gamma);
+            }
+        }
+    }
+}
+
 template <typename T>
 __global__ void add_kernel(const T* __restrict__ a,
                            const T* __restrict__ b,
@@ -118,13 +239,17 @@ __global__ void silu_and_mul_kernel(const T* __restrict__ input,
         const size_t row = index / static_cast<size_t>(width);
         const size_t col = index % static_cast<size_t>(width);
         const size_t base = row * input_width;
-        const double gate =
-            static_cast<double>(to_float(input[base + col]));
-        const double up =
-            static_cast<double>(to_float(input[base + static_cast<size_t>(width) + col]));
-        const double silu = gate / (1.0 + exp(-gate));
-        store_float(out + index, static_cast<float>(silu * up));
+        const float gate = to_float(input[base + col]);
+        const float up =
+            to_float(input[base + static_cast<size_t>(width) + col]);
+        const float silu = gate / (1.0f + expf(-gate));
+        store_float(out + index, silu * up);
     }
+}
+
+template <typename T>
+__device__ __forceinline__ float sigmoid_mul_fast_f32(float g) {
+    return 1.0f / (1.0f + expf(-g));
 }
 
 template <typename T>
@@ -137,7 +262,71 @@ __global__ void sigmoid_mul_kernel(const T* __restrict__ value,
          i < count; i += stride) {
         const float v = to_float(value[i]);
         const float g = to_float(gate[i]);
-        store_float(out + i, v * sigmoid_f32(g));
+        store_float(out + i, v * sigmoid_mul_fast_f32<T>(g));
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void set_vec8(T* __restrict__ dst, const float values[8]) {
+    alignas(16) T tmp[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        store_float(tmp + i, values[i]);
+    }
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(tmp);
+}
+
+template <typename T>
+__global__ void sigmoid_mul_vec8_kernel(const T* __restrict__ value,
+                                        const T* __restrict__ gate,
+                                        T* __restrict__ out,
+                                        size_t count) {
+    constexpr int kVec = 8;
+    const size_t vectors = count / kVec;
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (size_t index = tid; index < vectors; index += stride) {
+        const size_t base = index * kVec;
+        alignas(16) float v[kVec];
+        alignas(16) float g[kVec];
+        load_vec_as_float<T, kVec>(value + base, v);
+        load_vec_as_float<T, kVec>(gate + base, g);
+        float result[kVec];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+            result[i] = v[i] * sigmoid_mul_fast_f32<T>(g[i]);
+        }
+        set_vec8<T>(out + base, result);
+    }
+    const size_t tail = vectors * kVec;
+    for (size_t index = tail + tid; index < count; index += stride) {
+        store_float(out + index, to_float(value[index]) *
+                                      sigmoid_mul_fast_f32<T>(to_float(gate[index])));
+    }
+}
+
+__global__ void sigmoid_mul_f32_vec4_kernel(const float* __restrict__ value,
+                                            const float* __restrict__ gate,
+                                            float* __restrict__ out,
+                                            size_t count) {
+    constexpr int kVec = 4;
+    const size_t vectors = count / kVec;
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (size_t index = tid; index < vectors; index += stride) {
+        const size_t base = index * kVec;
+        const float4 v = *reinterpret_cast<const float4*>(value + base);
+        const float4 g = *reinterpret_cast<const float4*>(gate + base);
+        const float4 r{
+            v.x / (1.0f + expf(-g.x)),
+            v.y / (1.0f + expf(-g.y)),
+            v.z / (1.0f + expf(-g.z)),
+            v.w / (1.0f + expf(-g.w))};
+        *reinterpret_cast<float4*>(out + base) = r;
+    }
+    const size_t tail = vectors * kVec;
+    for (size_t index = tail + tid; index < count; index += stride) {
+        out[index] = value[index] / (1.0f + expf(-gate[index]));
     }
 }
 
@@ -178,6 +367,47 @@ __global__ void rope_kernel(T* __restrict__ data,
         const double y2 = x2 * cos_value + x1 * sin_value;
         store_float(data + first_index, static_cast<float>(y1));
         store_float(data + second_index, static_cast<float>(y2));
+    }
+}
+
+template <typename T>
+__global__ void rope_qk_kernel(T* __restrict__ q, uint64_t q_heads,
+                               T* __restrict__ k, uint64_t k_heads,
+                               uint64_t head_dim, uint64_t rotary_dim,
+                               const float* __restrict__ cache,
+                               const uint32_t* __restrict__ positions,
+                               uint64_t tokens, int interleaved,
+                               uint64_t q_pairs, uint64_t k_pairs) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const uint64_t half = rotary_dim / 2;
+    const size_t total = static_cast<size_t>(q_pairs + k_pairs);
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += stride) {
+        const bool is_q = index < static_cast<size_t>(q_pairs);
+        const size_t local = is_q ? index : index - static_cast<size_t>(q_pairs);
+        const uint64_t heads = is_q ? q_heads : k_heads;
+        T* data = is_q ? q : k;
+        const uint64_t pair = static_cast<uint64_t>(local) % half;
+        const uint64_t tmp = static_cast<uint64_t>(local) / half;
+        const uint64_t head = tmp % heads;
+        const uint64_t token = tmp / heads;
+        const uint64_t position = positions[token];
+        const size_t cache_base = static_cast<size_t>(position * rotary_dim);
+        const float cos_value = cache[cache_base + pair];
+        const float sin_value = cache[cache_base + half + pair];
+        const uint64_t first = interleaved != 0 ? (pair * 2) : pair;
+        const uint64_t second =
+            interleaved != 0 ? (pair * 2 + 1) : (pair + half);
+        const size_t base =
+            static_cast<size_t>((token * heads + head) * head_dim);
+        const size_t first_index = base + static_cast<size_t>(first);
+        const size_t second_index = base + static_cast<size_t>(second);
+        const float x1 = to_float(data[first_index]);
+        const float x2 = to_float(data[second_index]);
+        const float y1 = x1 * cos_value - x2 * sin_value;
+        const float y2 = x2 * cos_value + x1 * sin_value;
+        store_float(data + first_index, y1);
+        store_float(data + second_index, y2);
     }
 }
 
@@ -713,6 +943,75 @@ KestrelStatus launch_embedding_lookup(const uint32_t* token_ids,
     return check_kernel_launch();
 }
 
+/* Block-per-row vectorized RMSNorm for wide hidden sizes that fit one
+ * 256-thread block with VEC elements per thread. Keeps row values in
+ * registers so each element is loaded and stored once, accumulates the
+ * reduction in FP32, and folds the per-thread gamma into the write. */
+template <typename T, int VEC>
+__global__ __launch_bounds__(256, 2) void rms_norm_block_vec_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
+    uint64_t rows,
+    uint64_t hidden,
+    float eps) {
+    constexpr unsigned kThreads = 256u;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned warp = tid >> 5;
+    __shared__ float warp_sums[8];
+    float gamma[VEC];
+    const uint64_t col0 = static_cast<uint64_t>(tid) * VEC;
+    if (col0 + VEC <= hidden) {
+        load_vec_as_float<T, VEC>(weight + col0, gamma);
+    } else {
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) gamma[i] = 0.0f;
+    }
+    const float inv_hidden = hidden > 0 ? 1.0f / static_cast<float>(hidden) : 0.0f;
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const size_t base = static_cast<size_t>(row * hidden);
+        float x[VEC];
+        float sum = 0.0f;
+        if (col0 + VEC <= hidden) {
+            load_vec_as_float<T, VEC>(input + base + col0, x);
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) sum = fmaf(x[i], x[i], sum);
+        } else {
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                x[i] = (col0 + i < hidden) ? to_float(input[base + col0 + i]) : 0.0f;
+                sum = fmaf(x[i], x[i], sum);
+            }
+        }
+        sum = warp_reduce_sum_f32(sum);
+        if (lane == 0) warp_sums[warp] = sum;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+#pragma unroll
+            for (unsigned w = 0; w < kThreads / 32u; ++w) total += warp_sums[w];
+            warp_sums[0] = 1.0f / sqrtf(total * inv_hidden + eps);
+        }
+        __syncthreads();
+        const float inv_scale = warp_sums[0];
+        if (col0 + VEC <= hidden) {
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                store_float(out + base + col0 + i, x[i] * inv_scale * gamma[i]);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                if (col0 + i < hidden) {
+                    store_float(out + base + col0 + i, x[i] * inv_scale * gamma[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 KestrelStatus launch_rms_norm(const void* input,
                              const void* weight,
                              void* out,
@@ -723,6 +1022,94 @@ KestrelStatus launch_rms_norm(const void* input,
                              cudaStream_t stream) {
     if (rows == 0) {
         return KESTREL_OK;
+    }
+    const unsigned warp_blocks = static_cast<unsigned>(
+        std::min<uint64_t>((rows + 7u) / 8u, 65535u));
+    const uintptr_t align_mask =
+        (dtype == KESTREL_DTYPE_BF16 ? sizeof(__nv_bfloat16) : sizeof(__half)) *
+            8u - 1u;
+    const bool aligned_vec =
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(out) |
+          reinterpret_cast<uintptr_t>(weight)) &
+         align_mask) == 0;
+    if (hidden == 2048 && aligned_vec &&
+        (dtype == KESTREL_DTYPE_BF16 || dtype == KESTREL_DTYPE_F16)) {
+        const unsigned blocks = static_cast<unsigned>(
+            rows > 65535 ? 65535 : rows);
+        if (dtype == KESTREL_DTYPE_BF16) {
+            rms_norm_block_vec_kernel<__nv_bfloat16, 8>
+                <<<blocks, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(input),
+                    static_cast<const __nv_bfloat16*>(weight),
+                    static_cast<__nv_bfloat16*>(out), rows, hidden, eps);
+        } else {
+            rms_norm_block_vec_kernel<__half, 8>
+                <<<blocks, 256, 0, stream>>>(
+                    static_cast<const __half*>(input),
+                    static_cast<const __half*>(weight),
+                    static_cast<__half*>(out), rows, hidden, eps);
+        }
+        return check_kernel_launch();
+    }
+    if (hidden <= 256) {
+        if (aligned_vec && hidden == 256 &&
+            (dtype == KESTREL_DTYPE_BF16 || dtype == KESTREL_DTYPE_F16)) {
+            if (dtype == KESTREL_DTYPE_BF16) {
+                rms_norm_warp_vec_kernel<__nv_bfloat16, 8>
+                    <<<warp_blocks, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(input),
+                        static_cast<const __nv_bfloat16*>(weight),
+                        static_cast<__nv_bfloat16*>(out), rows, eps);
+            } else {
+                rms_norm_warp_vec_kernel<__half, 8>
+                    <<<warp_blocks, 256, 0, stream>>>(
+                        static_cast<const __half*>(input),
+                        static_cast<const __half*>(weight),
+                        static_cast<__half*>(out), rows, eps);
+            }
+            return check_kernel_launch();
+        }
+        if (aligned_vec && hidden == 128 &&
+            (dtype == KESTREL_DTYPE_BF16 || dtype == KESTREL_DTYPE_F16)) {
+            if (dtype == KESTREL_DTYPE_BF16) {
+                rms_norm_warp_vec_kernel<__nv_bfloat16, 4>
+                    <<<warp_blocks, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(input),
+                        static_cast<const __nv_bfloat16*>(weight),
+                        static_cast<__nv_bfloat16*>(out), rows, eps);
+            } else {
+                rms_norm_warp_vec_kernel<__half, 4>
+                    <<<warp_blocks, 256, 0, stream>>>(
+                        static_cast<const __half*>(input),
+                        static_cast<const __half*>(weight),
+                        static_cast<__half*>(out), rows, eps);
+            }
+            return check_kernel_launch();
+        }
+        switch (dtype) {
+            case KESTREL_DTYPE_F32:
+                rms_norm_warp_small_kernel<float><<<warp_blocks, 256, 0, stream>>>(
+                    static_cast<const float*>(input),
+                    static_cast<const float*>(weight),
+                    static_cast<float*>(out), rows, hidden, eps);
+                break;
+            case KESTREL_DTYPE_F16:
+                rms_norm_warp_small_kernel<__half><<<warp_blocks, 256, 0, stream>>>(
+                    static_cast<const __half*>(input),
+                    static_cast<const __half*>(weight),
+                    static_cast<__half*>(out), rows, hidden, eps);
+                break;
+            case KESTREL_DTYPE_BF16:
+                rms_norm_warp_small_kernel<__nv_bfloat16>
+                    <<<warp_blocks, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(input),
+                        static_cast<const __nv_bfloat16*>(weight),
+                        static_cast<__nv_bfloat16*>(out), rows, hidden, eps);
+                break;
+            default:
+                return KESTREL_ERR_UNSUPPORTED;
+        }
+        return check_kernel_launch();
     }
     const unsigned blocks =
         rows > 65535 ? 65535u : static_cast<unsigned>(rows);
@@ -829,24 +1216,51 @@ KestrelStatus launch_sigmoid_mul(const void* value,
     }
     const size_t total = static_cast<size_t>(numel);
     const unsigned blocks = grid_stride_blocks(total);
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(value) |
+                            reinterpret_cast<uintptr_t>(gate) |
+                            reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
     switch (dtype) {
         case KESTREL_DTYPE_F32:
-            sigmoid_mul_kernel<float><<<blocks, 256, 0, stream>>>(
-                static_cast<const float*>(value),
-                static_cast<const float*>(gate), static_cast<float*>(out),
-                total);
+            if (aligned8) {
+                const unsigned vec_blocks = grid_stride_blocks(total / 4 + 1);
+                sigmoid_mul_f32_vec4_kernel<<<vec_blocks, 256, 0, stream>>>(
+                    static_cast<const float*>(value),
+                    static_cast<const float*>(gate), static_cast<float*>(out),
+                    total);
+            } else {
+                sigmoid_mul_kernel<float><<<blocks, 256, 0, stream>>>(
+                    static_cast<const float*>(value),
+                    static_cast<const float*>(gate), static_cast<float*>(out),
+                    total);
+            }
             break;
         case KESTREL_DTYPE_F16:
-            sigmoid_mul_kernel<__half><<<blocks, 256, 0, stream>>>(
-                static_cast<const __half*>(value),
-                static_cast<const __half*>(gate), static_cast<__half*>(out),
-                total);
+            if (aligned8) {
+                const unsigned vec_blocks = grid_stride_blocks(total / 8 + 1);
+                sigmoid_mul_vec8_kernel<__half><<<vec_blocks, 256, 0, stream>>>(
+                    static_cast<const __half*>(value),
+                    static_cast<const __half*>(gate), static_cast<__half*>(out),
+                    total);
+            } else {
+                sigmoid_mul_kernel<__half><<<blocks, 256, 0, stream>>>(
+                    static_cast<const __half*>(value),
+                    static_cast<const __half*>(gate), static_cast<__half*>(out),
+                    total);
+            }
             break;
         case KESTREL_DTYPE_BF16:
-            sigmoid_mul_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(value),
-                static_cast<const __nv_bfloat16*>(gate),
-                static_cast<__nv_bfloat16*>(out), total);
+            if (aligned8) {
+                const unsigned vec_blocks = grid_stride_blocks(total / 8 + 1);
+                sigmoid_mul_vec8_kernel<__nv_bfloat16><<<vec_blocks, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(value),
+                    static_cast<const __nv_bfloat16*>(gate),
+                    static_cast<__nv_bfloat16*>(out), total);
+            } else {
+                sigmoid_mul_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(value),
+                    static_cast<const __nv_bfloat16*>(gate),
+                    static_cast<__nv_bfloat16*>(out), total);
+            }
             break;
         default:
             return KESTREL_ERR_UNSUPPORTED;
@@ -872,6 +1286,36 @@ KestrelStatus launch_rope(void* q,
     }
     const uint64_t half = rotary_dim / 2;
     const uint64_t q_pairs = tokens * q_heads * half;
+    const uint64_t k_pairs = tokens * k_heads * half;
+    if (has_k != 0 && k != nullptr && q != nullptr &&
+        (q_pairs + k_pairs) > 0 && half > 0) {
+        const size_t total = static_cast<size_t>(q_pairs + k_pairs);
+        const unsigned blocks = grid_stride_blocks(total);
+        switch (dtype) {
+            case KESTREL_DTYPE_F32:
+                rope_qk_kernel<float><<<blocks, 256, 0, stream>>>(
+                    static_cast<float*>(q), q_heads, static_cast<float*>(k),
+                    k_heads, head_dim, rotary_dim, cache, positions, tokens,
+                    interleaved, q_pairs, k_pairs);
+                break;
+            case KESTREL_DTYPE_F16:
+                rope_qk_kernel<__half><<<blocks, 256, 0, stream>>>(
+                    static_cast<__half*>(q), q_heads, static_cast<__half*>(k),
+                    k_heads, head_dim, rotary_dim, cache, positions, tokens,
+                    interleaved, q_pairs, k_pairs);
+                break;
+            case KESTREL_DTYPE_BF16:
+                rope_qk_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+                    static_cast<__nv_bfloat16*>(q), q_heads,
+                    static_cast<__nv_bfloat16*>(k), k_heads, head_dim,
+                    rotary_dim, cache, positions, tokens, interleaved, q_pairs,
+                    k_pairs);
+                break;
+            default:
+                return KESTREL_ERR_UNSUPPORTED;
+        }
+        return check_kernel_launch();
+    }
     if (q_pairs > 0) {
         const size_t total = static_cast<size_t>(q_pairs);
         const unsigned blocks = grid_stride_blocks(total);
@@ -900,7 +1344,6 @@ KestrelStatus launch_rope(void* q,
         }
     }
     if (has_k != 0 && k != nullptr) {
-        const uint64_t k_pairs = tokens * k_heads * half;
         if (k_pairs > 0) {
             const size_t total = static_cast<size_t>(k_pairs);
             const unsigned blocks = grid_stride_blocks(total);

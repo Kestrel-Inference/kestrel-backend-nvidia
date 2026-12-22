@@ -1,6 +1,7 @@
 #include "kernels.h"
 
 #include "kernels_common.cuh"
+#include "kernels_fp4.h"
 #include "nvfp4_mma.cuh"
 
 #include <cmath>
@@ -916,6 +917,492 @@ __global__ void moe_route_quant_select_kernel(float* __restrict__ probs,
             }
         }
     }
+}
+
+__device__ __forceinline__ uint32_t moe_pack_f16x2(float a, float b) {
+    const __half2 value = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&value);
+}
+
+__device__ __forceinline__ uint32_t moe_load_shared_f16x2(const __half* ptr) {
+    return *reinterpret_cast<const uint32_t*>(ptr);
+}
+
+__device__ __forceinline__ void moe_mma_f16_m16n8k16(
+    float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+/* Register-resident softmax + top-k selection for up to 256 experts. Each
+ * lane keeps its experts in registers, so the k selection passes avoid the
+ * global probs read-modify-write used by moe_route_quant_select_kernel.
+ * Ordering and tie-break match the scalar/warp reference: descending score,
+ * lower expert id first, -INFINITY entries skipped. */
+__global__ void moe_route_select_register_kernel(
+    const float* __restrict__ probs, uint32_t* __restrict__ selected_idx,
+    float* __restrict__ selected_prob, uint64_t tokens, uint64_t experts,
+    uint64_t top_k, int norm_topk) {
+    constexpr int kRegs = 8;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    for (uint64_t token = static_cast<uint64_t>(blockIdx.x) * warps + warp;
+         token < tokens;
+         token += static_cast<uint64_t>(gridDim.x) * warps) {
+        const float* row_probs = probs + token * experts;
+        float values[kRegs];
+        float local_max = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const uint64_t expert = lane + static_cast<unsigned>(j) * 32u;
+            const float value =
+                expert < experts ? row_probs[expert] : -INFINITY;
+            values[j] = value;
+            local_max = fmaxf(local_max, value);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_max = fmaxf(
+                local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
+        }
+        float local_sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const uint64_t expert = lane + static_cast<unsigned>(j) * 32u;
+            if (expert < experts) {
+                const float value = expf(values[j] - local_max);
+                values[j] = value;
+                local_sum += value;
+            } else {
+                values[j] = 0.0f;
+            }
+        }
+        float sum_exp = local_sum;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, offset);
+        }
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const uint64_t expert = lane + static_cast<unsigned>(j) * 32u;
+            values[j] =
+                expert < experts ? values[j] / sum_exp : -INFINITY;
+        }
+        uint32_t* row_idx = selected_idx + token * top_k;
+        float* row_sel_prob = selected_prob + token * top_k;
+        for (uint64_t rank = 0; rank < top_k; ++rank) {
+            float best_score = -INFINITY;
+            int best_id = -1;
+#pragma unroll
+            for (int j = 0; j < kRegs; ++j) {
+                const uint64_t expert = lane + static_cast<unsigned>(j) * 32u;
+                if (expert >= experts) {
+                    continue;
+                }
+                const float score = values[j];
+                if (score == -INFINITY) {
+                    continue;
+                }
+                const int id = static_cast<int>(expert);
+                if (best_id < 0 || score > best_score ||
+                    (score == best_score && id < best_id)) {
+                    best_score = score;
+                    best_id = id;
+                }
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float other_score =
+                    __shfl_xor_sync(0xFFFFFFFFu, best_score, offset);
+                const int other_id =
+                    __shfl_xor_sync(0xFFFFFFFFu, best_id, offset);
+                if (other_id >= 0 &&
+                    (best_id < 0 || other_score > best_score ||
+                     (other_score == best_score && other_id < best_id))) {
+                    best_score = other_score;
+                    best_id = other_id;
+                }
+            }
+            if (best_id < 0) {
+                best_id = 0;
+                best_score = 0.0f;
+            }
+            if (lane == 0u) {
+                row_idx[rank] = static_cast<uint32_t>(best_id);
+                row_sel_prob[rank] = best_score;
+            }
+#pragma unroll
+            for (int j = 0; j < kRegs; ++j) {
+                if (lane + static_cast<unsigned>(j) * 32u ==
+                    static_cast<unsigned>(best_id)) {
+                    values[j] = -INFINITY;
+                }
+            }
+        }
+        if (norm_topk != 0 && lane == 0u) {
+            float sum = 0.0f;
+            for (uint64_t rank = 0; rank < top_k; ++rank) {
+                sum += row_sel_prob[rank];
+            }
+            for (uint64_t rank = 0; rank < top_k; ++rank) {
+                row_sel_prob[rank] /= sum;
+            }
+        }
+    }
+}
+
+/* Programmatic dependent launch wait for a secondary kernel that consumes a
+ * primary kernel's output through the PDL attribute. Compiles away below
+ * SM90 where the host dispatcher never enables PDL. */
+__device__ __forceinline__ void moe_route_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ uint32_t moe_route_warp_max_u32(uint32_t value) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __reduce_max_sync(0xFFFFFFFFu, value);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other =
+            __shfl_xor_sync(0xFFFFFFFFu, value, offset);
+        value = other > value ? other : value;
+    }
+    return value;
+#endif
+}
+
+__device__ __forceinline__ uint32_t moe_route_warp_min_u32(uint32_t value) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __reduce_min_sync(0xFFFFFFFFu, value);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other =
+            __shfl_xor_sync(0xFFFFFFFFu, value, offset);
+        value = other < value ? other : value;
+    }
+    return value;
+#endif
+}
+
+/* Register-resident softmax + top-k for up to 256 experts using integer
+ * reduction intrinsics for each rank selection, matching the scalar/warp
+ * reference ordering, tie-break and FP32 rounding exactly. */
+__device__ __forceinline__ void moe_route_select_from_logits_opt(
+    const float* __restrict__ logits, uint32_t* __restrict__ row_idx,
+    float* __restrict__ row_sel_prob, uint64_t experts, uint64_t top_k,
+    int norm_topk, unsigned lane) {
+    constexpr int kRegs = 8;
+    float values[kRegs];
+    float local_max = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const uint64_t expert = lane + (unsigned)j * 32u;
+        const float value = expert < experts ? logits[expert] : -INFINITY;
+        values[j] = value;
+        local_max = fmaxf(local_max, value);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max,
+                          __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
+    }
+    float local_sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const uint64_t expert = lane + (unsigned)j * 32u;
+        if (expert < experts) {
+            const float value = expf(values[j] - local_max);
+            values[j] = value;
+            local_sum += value;
+        } else {
+            values[j] = 0.0f;
+        }
+    }
+    float sum_exp = local_sum;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, offset);
+    }
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const uint64_t expert = lane + (unsigned)j * 32u;
+        values[j] = expert < experts ? values[j] / sum_exp : -INFINITY;
+    }
+    for (uint64_t rank = 0; rank < top_k; ++rank) {
+        float best_score = -INFINITY;
+        int best_id = -1;
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const uint64_t expert = lane + (unsigned)j * 32u;
+            if (expert >= experts) continue;
+            const float score = values[j];
+            if (score == -INFINITY) continue;
+            const int id = static_cast<int>(expert);
+            if (best_id < 0 || score > best_score ||
+                (score == best_score && id < best_id)) {
+                best_score = score;
+                best_id = id;
+            }
+        }
+        const uint32_t bits = __float_as_uint(best_score);
+        const uint32_t head = (best_id >= 0)
+                                  ? ((bits & 0x80000000u) ? ~bits
+                                                          : (bits | 0x80000000u))
+                                  : 0u;
+        const uint32_t top = moe_route_warp_max_u32(head);
+        const uint32_t cand = (best_id >= 0 && head == top)
+                                  ? static_cast<uint32_t>(best_id)
+                                  : 0xFFFFFFFFu;
+        const uint32_t win = moe_route_warp_min_u32(cand);
+        const int winner =
+            (win == 0xFFFFFFFFu) ? 0 : static_cast<int>(win);
+        float winner_score = 0.0f;
+        if (win != 0xFFFFFFFFu) {
+            const uint32_t ordered =
+                (top & 0x80000000u) ? (top ^ 0x80000000u) : ~top;
+            winner_score = __uint_as_float(ordered);
+        }
+        if (lane == 0u) {
+            row_idx[rank] = static_cast<uint32_t>(winner);
+            row_sel_prob[rank] = winner_score;
+        }
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            if (lane + (unsigned)j * 32u == (unsigned)winner) {
+                values[j] = -INFINITY;
+            }
+        }
+    }
+    if (norm_topk != 0 && lane == 0u) {
+        float sum = 0.0f;
+        for (uint64_t rank = 0; rank < top_k; ++rank) {
+            sum += row_sel_prob[rank];
+        }
+        for (uint64_t rank = 0; rank < top_k; ++rank) {
+            row_sel_prob[rank] /= sum;
+        }
+    }
+}
+
+template <bool WAIT>
+__global__ void moe_route_select_opt_kernel(
+    const float* __restrict__ probs, uint32_t* __restrict__ selected_idx,
+    float* __restrict__ selected_prob, uint64_t tokens, uint64_t experts,
+    uint64_t top_k, int norm_topk) {
+    if (WAIT) moe_route_pdl_wait();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    for (uint64_t token = static_cast<uint64_t>(blockIdx.x) * warps + warp;
+         token < tokens;
+         token += static_cast<uint64_t>(gridDim.x) * warps) {
+        moe_route_select_from_logits_opt(
+            probs + token * experts, selected_idx + token * top_k,
+            selected_prob + token * top_k, experts, top_k, norm_topk, lane);
+    }
+}
+
+/* Small-token W4 group-32 router logits: each warp computes EPW adjacent
+ * experts for the same token and reuses each loaded hidden-value group across
+ * them, preserving the exact per-lane accumulation and reduction order of
+ * warp_dot_weight_row. */
+template <int EPW>
+__global__ void moe_route_quant_logits_epw_kernel(
+    const __nv_bfloat16* __restrict__ hidden, WeightDesc router,
+    float* __restrict__ probs, uint64_t tokens, uint64_t experts,
+    uint64_t hidden_size) {
+    kestrel_pdl_trigger();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    const uint64_t groups_per_token = experts / EPW;
+    const uint64_t warp_global =
+        static_cast<uint64_t>(blockIdx.x) * warps + warp;
+    const uint64_t total_warps = tokens * groups_per_token;
+    const uint64_t groups = hidden_size >> 5;
+    const bool x_aligned =
+        (reinterpret_cast<uintptr_t>(hidden) & 15u) == 0;
+    for (uint64_t w = warp_global; w < total_warps;
+         w += static_cast<uint64_t>(gridDim.x) * warps) {
+        const uint64_t token = w / groups_per_token;
+        const uint64_t expert0 = (w % groups_per_token) * EPW;
+        const __nv_bfloat16* x = hidden + token * hidden_size;
+        float sums[EPW];
+#pragma unroll
+        for (int e = 0; e < EPW; ++e) sums[e] = 0.0f;
+        const uint8_t* rows[EPW];
+        const uint16_t* scales[EPW];
+        bool aligned[EPW];
+#pragma unroll
+        for (int e = 0; e < EPW; ++e) {
+            rows[e] = router.qdata + (expert0 + e) * (hidden_size >> 1);
+            scales[e] = router.scales + (expert0 + e) * groups;
+            aligned[e] = (reinterpret_cast<uintptr_t>(rows[e]) & 15u) == 0;
+        }
+        for (uint64_t group = lane; group < groups; group += 32) {
+            const uint64_t base_col = group << 5;
+            float xs[32];
+            load_x16_values(x + base_col, x_aligned, xs);
+            load_x16_values(x + base_col + 16, x_aligned, xs + 16);
+#pragma unroll
+            for (int e = 0; e < EPW; ++e) {
+                const uint4 packed = load_uint4_safe(
+                    rows[e] + (group << 4), aligned[e]);
+                const float scale = f16_bits_to_f32(scales[e][group]);
+                sums[e] += dot_int4_group32(packed, xs) * scale;
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < EPW; ++e) {
+            const float dot = warp_reduce_sum(sums[e]);
+            if (lane == 0u) {
+                probs[token * experts + expert0 + e] = dot;
+            }
+        }
+    }
+}
+
+/* W4 group-32 router logits via FP16 tensor cores: block tile 64 tokens x
+ * 128 experts, K stage 32 with weights dequantized into FP16 shared tiles
+ * and BF16 hidden rows converted to FP16. Epilogue writes FP32 logits. */
+__global__ __launch_bounds__(256, 2) void moe_route_w4_mma_logits_kernel(
+    const __nv_bfloat16* __restrict__ a, WeightDesc weight,
+    float* __restrict__ out, uint64_t m, uint64_t n, uint64_t k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 32;
+    constexpr int BStride = 40;
+    __shared__ __align__(16) __half s_a[BM][BStride];
+    __shared__ __align__(16) __half s_w[BN][BStride];
+    __shared__ float int4_lut[16];
+    const unsigned tid = threadIdx.x;
+    if (tid < 16u) {
+        int4_lut[tid] =
+            static_cast<float>((static_cast<int>(tid) ^ 8) - 8);
+    }
+    __syncthreads();
+    const uint64_t m0 = static_cast<uint64_t>(blockIdx.y) * BM;
+    const uint64_t n0 = static_cast<uint64_t>(blockIdx.x) * BN;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned group = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp_m = warp >> 1;
+    const unsigned warp_n = warp & 1u;
+    const uint64_t groups = k >> 5;
+    const uint64_t row_bytes = k >> 1;
+    const bool w_aligned = (reinterpret_cast<uintptr_t>(weight.qdata) & 15u) == 0;
+    const bool a_aligned = (reinterpret_cast<uintptr_t>(a) & 15u) == 0;
+    float acc[8][4] = {};
+    for (uint64_t k0 = 0; k0 < k; k0 += BK) {
+        if (tid < BN) {
+            const uint64_t wrow = tid;
+            const uint64_t nrow = n0 + wrow;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&s_w[wrow][0]);
+            if (nrow < n) {
+                const uint8_t* src =
+                    weight.qdata + nrow * row_bytes + (k0 >> 1);
+                const uint4 packed = load_uint4_safe(src, w_aligned);
+                const uint32_t words[4] = {packed.x, packed.y, packed.z,
+                                           packed.w};
+                const float scale =
+                    f16_bits_to_f32(weight.scales[nrow * groups + (k0 >> 5)]);
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    const uint32_t byte =
+                        (words[p >> 2] >> ((p & 3) * 8)) & 0xFFu;
+                    const float lo = int4_lut[byte & 0x0Fu] * scale;
+                    const float hi = int4_lut[byte >> 4] * scale;
+                    dst[p] = moe_pack_f16x2(lo, hi);
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    dst[p] = 0u;
+                }
+            }
+        } else if (tid < BN + (BM * BK) / 16) {
+            const unsigned idx = tid - BN;
+            const unsigned row_local = idx >> 1;
+            const unsigned half = idx & 1u;
+            const uint64_t row = m0 + row_local;
+            uint4* dst = reinterpret_cast<uint4*>(
+                &s_a[row_local][half * 16]);
+            if (row < m) {
+                const __nv_bfloat16* src =
+                    a + row * k + k0 + half * 16;
+                alignas(16) __nv_bfloat16 tmp[16];
+                if (a_aligned) {
+                    const uint4* v = reinterpret_cast<const uint4*>(src);
+                    const uint4 first = v[0];
+                    const uint4 second = v[1];
+                    memcpy(tmp, &first, 16);
+                    memcpy(tmp + 8, &second, 16);
+                } else {
+                    memcpy(tmp, src, sizeof(tmp));
+                }
+                uint32_t* out_words = reinterpret_cast<uint32_t*>(dst);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const __nv_bfloat16* pair_vals = tmp + j * 2;
+                    out_words[j] = moe_pack_f16x2(
+                        __bfloat162float(pair_vals[0]),
+                        __bfloat162float(pair_vals[1]));
+                }
+            } else {
+                dst[0] = make_uint4(0, 0, 0, 0);
+                dst[1] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ksub = 0; ksub < BK; ksub += 16) {
+            const unsigned ar0 = warp_m * 16 + group;
+            const unsigned ar1 = ar0 + 8;
+            const unsigned ac0 = ksub + 2 * pair;
+            const unsigned ac1 = ac0 + 8;
+            const uint32_t a0 = moe_load_shared_f16x2(&s_a[ar0][ac0]);
+            const uint32_t a1 = moe_load_shared_f16x2(&s_a[ar1][ac0]);
+            const uint32_t a2 = moe_load_shared_f16x2(&s_a[ar0][ac1]);
+            const uint32_t a3 = moe_load_shared_f16x2(&s_a[ar1][ac1]);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const unsigned wr = warp_n * 64 + nt * 8 + group;
+                const uint32_t b0 =
+                    moe_load_shared_f16x2(&s_w[wr][ksub + 2 * pair]);
+                const uint32_t b1 =
+                    moe_load_shared_f16x2(&s_w[wr][ksub + 2 * pair + 8]);
+                moe_mma_f16_m16n8k16(acc[nt], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t row0 = m0 + warp_m * 16 + group;
+    const uint64_t row1 = row0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const uint64_t col0 =
+            n0 + warp_n * 64 + nt * 8 + 2 * pair;
+        const uint64_t col1 = col0 + 1;
+        if (row0 < m) {
+            if (col0 < n) out[row0 * n + col0] = acc[nt][0];
+            if (col1 < n) out[row0 * n + col1] = acc[nt][1];
+        }
+        if (row1 < m) {
+            if (col0 < n) out[row1 * n + col0] = acc[nt][2];
+            if (col1 < n) out[row1 * n + col1] = acc[nt][3];
+        }
+    }
+#endif
 }
 
 template <typename T>
@@ -2218,8 +2705,25 @@ __global__ void moe_cached_reduce_kernel(
     T* __restrict__ out,
     uint64_t tokens,
     uint64_t top_k,
-    uint64_t hidden_size) {
+    uint64_t hidden_size,
+    uint8_t* __restrict__ missing_mask) {
     const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
+    if (missing_mask != nullptr) {
+        const uint64_t assignments = tokens * top_k;
+        const size_t mask_stride =
+            static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t a = static_cast<size_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+             a < assignments; a += mask_stride) {
+            const uint64_t token = static_cast<uint64_t>(a) / top_k;
+            const uint64_t sel = static_cast<uint64_t>(a) % top_k;
+            uint32_t pool_slot = 0;
+            const bool resident = cached_routed_slot(
+                selected_idx, expert_slots, token, sel, top_k, num_experts,
+                max_slots, &pool_slot);
+            missing_mask[a] = resident ? 0u : 1u;
+        }
+    }
     const size_t total = static_cast<size_t>(tokens * hidden_size);
     const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
     for (size_t index =
@@ -2247,6 +2751,196 @@ __global__ void moe_cached_reduce_kernel(
                    factor;
         }
         store_float(out + index, acc);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void moe_store_f32x8(T* dst, const float a[8]) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a[0], a[1]);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a[2], a[3]);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(a[4], a[5]);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(a[6], a[7]);
+        const __nv_bfloat162_raw r0 = b0, r1 = b1, r2 = b2, r3 = b3;
+        uint4 out;
+        out.x = static_cast<uint32_t>(r0.x) |
+                (static_cast<uint32_t>(r0.y) << 16);
+        out.y = static_cast<uint32_t>(r1.x) |
+                (static_cast<uint32_t>(r1.y) << 16);
+        out.z = static_cast<uint32_t>(r2.x) |
+                (static_cast<uint32_t>(r2.y) << 16);
+        out.w = static_cast<uint32_t>(r3.x) |
+                (static_cast<uint32_t>(r3.y) << 16);
+        *reinterpret_cast<uint4*>(dst) = out;
+    } else if constexpr (std::is_same_v<T, __half>) {
+        const __half2 b0 = __floats2half2_rn(a[0], a[1]);
+        const __half2 b1 = __floats2half2_rn(a[2], a[3]);
+        const __half2 b2 = __floats2half2_rn(a[4], a[5]);
+        const __half2 b3 = __floats2half2_rn(a[6], a[7]);
+        const __half2_raw r0 = b0, r1 = b1, r2 = b2, r3 = b3;
+        uint4 out;
+        out.x = static_cast<uint32_t>(r0.x) |
+                (static_cast<uint32_t>(r0.y) << 16);
+        out.y = static_cast<uint32_t>(r1.x) |
+                (static_cast<uint32_t>(r1.y) << 16);
+        out.z = static_cast<uint32_t>(r2.x) |
+                (static_cast<uint32_t>(r2.y) << 16);
+        out.w = static_cast<uint32_t>(r3.x) |
+                (static_cast<uint32_t>(r3.y) << 16);
+        *reinterpret_cast<uint4*>(dst) = out;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = static_cast<T>(a[i]);
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void moe_reduce_half_fixed_t(
+    const __half* __restrict__ partial, const float* __restrict__ weights,
+    uint64_t token, uint64_t hidden, uint64_t out_stride,
+    uint64_t out_offset, T* out) {
+    constexpr int kSlots = 9;
+    float w[kSlots];
+#pragma unroll
+    for (int i = 0; i < kSlots; ++i) {
+        w[i] = weights[i];
+    }
+    const size_t token_base =
+        static_cast<size_t>(token) * kSlots * hidden;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * 8u;
+    for (uint64_t base = static_cast<uint64_t>(threadIdx.x) * 8u;
+         base < hidden; base += stride) {
+        float acc[8] = {};
+#pragma unroll
+        for (int sel = 0; sel < kSlots; ++sel) {
+            if (w[sel] == 0.0f) {
+                continue;
+            }
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                partial + token_base + static_cast<size_t>(sel) * hidden +
+                base);
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const __half2 h2 =
+                    *reinterpret_cast<const __half2*>(&words[i]);
+                const float2 f = __half22float2(h2);
+                acc[i * 2] = fmaf(w[sel], f.x, acc[i * 2]);
+                acc[i * 2 + 1] = fmaf(w[sel], f.y, acc[i * 2 + 1]);
+            }
+        }
+        const uint64_t out_index =
+            static_cast<uint64_t>(token) * out_stride + out_offset + base;
+        moe_store_f32x8(out + out_index, acc);
+    }
+}
+
+template <typename T>
+__global__ void moe_cached_reduce_half_kernel(
+    const __half* __restrict__ partial,
+    const uint32_t* __restrict__ selected_idx,
+    const float* __restrict__ selected_prob,
+    const uint32_t* __restrict__ expert_slots,
+    const float* __restrict__ shared_scale,
+    int has_shared,
+    int has_shared_gate_weight,
+    uint64_t num_experts,
+    uint32_t max_slots,
+    T* __restrict__ out,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t hidden_size,
+    uint64_t out_stride,
+    uint64_t out_offset) {
+    const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
+    __shared__ float slot_weights[32];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t threads = blockDim.x;
+    const bool cached_weights = slots <= 32;
+    for (uint64_t token = blockIdx.x; token < tokens; token += gridDim.x) {
+        if (cached_weights) {
+            for (uint64_t i = tid; i < slots; i += threads) {
+                float weight = 0.0f;
+                if (i < top_k) {
+                    uint32_t pool_slot = 0;
+                    if (cached_routed_slot(
+                            selected_idx, expert_slots, token, i, top_k,
+                            num_experts, max_slots, &pool_slot)) {
+                        weight = selected_prob[token * top_k + i];
+                    }
+                } else if (has_shared != 0) {
+                    weight = has_shared_gate_weight != 0
+                                 ? shared_scale[token]
+                                 : 1.0f;
+                }
+                slot_weights[i] = weight;
+            }
+            __syncthreads();
+        }
+        if (cached_weights && top_k == 8 && has_shared != 0) {
+            moe_reduce_half_fixed_t<T>(partial, slot_weights, token,
+                                       hidden_size, out_stride, out_offset,
+                                       out);
+        } else {
+            const uint64_t pairs = hidden_size >> 1;
+            for (uint64_t p = tid; p < pairs; p += threads) {
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                for (uint64_t sel = 0; sel < slots; ++sel) {
+                    float weight = 0.0f;
+                    if (cached_weights) {
+                        weight = slot_weights[sel];
+                    } else if (sel < top_k) {
+                        uint32_t pool_slot = 0;
+                        if (cached_routed_slot(
+                                selected_idx, expert_slots, token, sel, top_k,
+                                num_experts, max_slots, &pool_slot)) {
+                            weight = selected_prob[token * top_k + sel];
+                        }
+                    } else if (has_shared != 0) {
+                        weight = has_shared_gate_weight != 0
+                                     ? shared_scale[token]
+                                     : 1.0f;
+                    }
+                    if (weight == 0.0f) {
+                        continue;
+                    }
+                    const size_t offset = static_cast<size_t>(
+                        (token * slots + sel) * hidden_size + p * 2u);
+                    const __half2 hv =
+                        *reinterpret_cast<const __half2*>(partial + offset);
+                    const float2 fv = __half22float2(hv);
+                    acc0 = fmaf(weight, fv.x, acc0);
+                    acc1 = fmaf(weight, fv.y, acc1);
+                }
+                const size_t out_index = static_cast<size_t>(
+                    token * out_stride + out_offset + p * 2u);
+                if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+                    const __nv_bfloat162 bv =
+                        __floats2bfloat162_rn(acc0, acc1);
+                    const __nv_bfloat162_raw br = bv;
+                    const uint32_t bits =
+                        static_cast<uint32_t>(br.x) |
+                        (static_cast<uint32_t>(br.y) << 16);
+                    *reinterpret_cast<uint32_t*>(out + out_index) = bits;
+                } else if constexpr (std::is_same_v<T, __half>) {
+                    const __half2 hv2 = __floats2half2_rn(acc0, acc1);
+                    const __half2_raw hr = hv2;
+                    const uint32_t bits =
+                        static_cast<uint32_t>(hr.x) |
+                        (static_cast<uint32_t>(hr.y) << 16);
+                    *reinterpret_cast<uint32_t*>(out + out_index) = bits;
+                } else {
+                    out[out_index] = static_cast<T>(acc0);
+                    out[out_index + 1] = static_cast<T>(acc1);
+                }
+            }
+        }
+        if (cached_weights && token + gridDim.x < tokens) {
+            __syncthreads();
+        }
     }
 }
 
@@ -2344,6 +3038,87 @@ __global__ void moe_cached_group_scatter_kernel(
         } else {
             const uint32_t token = static_cast<uint32_t>(index - routed);
             key = token * slots_u + top_k_u;
+            group = static_cast<uint32_t>(num_experts);
+        }
+        const uint32_t position = atomicAdd(&cursor[group], 1u);
+        assignments[position] = key;
+    }
+}
+
+/* Single-block grouping kernel for the fused FP4 path: builds offsets and
+ * assignments from selected_idx in one launch (shared histogram instead of
+ * memset + count + prefix + scatter kernel chain). */
+__global__ void moe_fused_group_build_kernel(
+    const uint32_t* __restrict__ selected_idx,
+    const uint32_t* __restrict__ expert_slots,
+    uint32_t* __restrict__ offsets,
+    uint32_t* __restrict__ assignments,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t slots,
+    uint64_t num_experts,
+    uint32_t max_slots,
+    int has_shared,
+    uint64_t groups) {
+    /* Shared layout: hist[groups] followed by cursor[groups]. */
+    extern __shared__ uint32_t shared_hist[];
+    uint32_t* hist = shared_hist;
+    uint32_t* cursor = shared_hist + groups;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t threads = blockDim.x;
+    for (uint64_t g = tid; g < groups; g += threads) {
+        hist[g] = 0u;
+    }
+    __syncthreads();
+    const uint64_t routed = tokens * top_k;
+    const uint64_t total = routed + (has_shared != 0 ? tokens : 0);
+    const uint32_t top_k_u = static_cast<uint32_t>(top_k);
+    for (uint64_t index = tid; index < total; index += threads) {
+        if (index < routed) {
+            const uint32_t expert = selected_idx[index];
+            if (expert < num_experts) {
+                const uint32_t slot = expert_slots[expert];
+                if (slot != 0xFFFFFFFFu && slot < max_slots) {
+                    atomicAdd(&hist[expert], 1u);
+                }
+            }
+        } else {
+            atomicAdd(&hist[num_experts], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t running = 0u;
+        for (uint64_t g = 0; g < groups; ++g) {
+            offsets[g] = running;
+            cursor[g] = running;
+            running += hist[g];
+        }
+        offsets[groups] = running;
+    }
+    __syncthreads();
+    for (uint64_t index = tid; index < total; index += threads) {
+        uint32_t group = 0u;
+        uint32_t key = 0u;
+        if (index < routed) {
+            const uint32_t expert = selected_idx[index];
+            if (expert >= num_experts) {
+                continue;
+            }
+            const uint32_t slot = expert_slots[expert];
+            if (slot == 0xFFFFFFFFu || slot >= max_slots) {
+                continue;
+            }
+            const uint32_t token =
+                static_cast<uint32_t>(index / top_k_u);
+            const uint32_t rank =
+                static_cast<uint32_t>(index - static_cast<uint64_t>(token) *
+                                                  top_k_u);
+            key = token * static_cast<uint32_t>(slots) + rank;
+            group = expert;
+        } else {
+            const uint32_t token = static_cast<uint32_t>(index - routed);
+            key = token * static_cast<uint32_t>(slots) + top_k_u;
             group = static_cast<uint32_t>(num_experts);
         }
         const uint32_t position = atomicAdd(&cursor[group], 1u);
@@ -2835,6 +3610,1202 @@ __global__ void moe_cached_down_grouped_nvfp4_mma(
 #endif
 }
 
+
+/* ---------------------------------------------------------------------------
+ * High-throughput grouped/small-batch BF16 MMA MoE kernels.
+ *
+ * The weight matrix is staged in registers and reused across a token tile
+ * (up to kTokenTiles*8 assignments) and kChannelGroups*16 output channels.
+ * NVFP4 groups (16 weights) and BLOCK_SCALED INT4 groups (32 weights) decode
+ * into the same BF16 MMA fragment layout (K permuted identically in both
+ * operands). Epilogue reductions run in shared memory per 8-token tile.
+ * ------------------------------------------------------------------------- */
+constexpr int kMoeMmaPrefillChannelGroups = 1;
+constexpr int kMoeMmaPrefillTokenTiles = 4;
+constexpr int kMoeMmaDownChannelGroups = 4;
+constexpr int kMoeMmaDownTokenTiles = 4;
+constexpr int kMoeMmaSmallTokenTiles = 1;
+constexpr int kMoeMmaSmallChannelGroups = 1;
+constexpr int kMoeMmaSmallDownChannelGroups = 4;
+constexpr uint64_t kMoeSmallBatchMaxTokens = 16;
+constexpr int kMoeSmallMaxAssignments = 128;
+
+__device__ __forceinline__ float moe_fast_silu_f32(float value) {
+    return value / (1.0f + __expf(-value));
+}
+
+__device__ __forceinline__ float moe_fast_sigmoid_f32(float value) {
+    return 1.0f / (1.0f + __expf(-value));
+}
+
+__device__ __forceinline__ uint2 moe_int4_bf16_fragment(uint32_t packed,
+                                                        float scale) {
+    const uint32_t n0 = packed & 0xFu;
+    const uint32_t n1 = (packed >> 4) & 0xFu;
+    const uint32_t n2 = (packed >> 8) & 0xFu;
+    const uint32_t n3 = (packed >> 12) & 0xFu;
+    const float q0 = static_cast<float>(static_cast<int>(n0 ^ 8u) - 8) * scale;
+    const float q1 = static_cast<float>(static_cast<int>(n1 ^ 8u) - 8) * scale;
+    const float q2 = static_cast<float>(static_cast<int>(n2 ^ 8u) - 8) * scale;
+    const float q3 = static_cast<float>(static_cast<int>(n3 ^ 8u) - 8) * scale;
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(q0, q1);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(q2, q3);
+    const __nv_bfloat162_raw l = lo;
+    const __nv_bfloat162_raw h = hi;
+    return make_uint2(l.x | (static_cast<unsigned>(l.y) << 16),
+                      h.x | (static_cast<unsigned>(h.y) << 16));
+}
+
+template <bool kNvfp4>
+__device__ __forceinline__ void moe_load_weight_row16(const WeightDesc& w,
+                                                      uint64_t row,
+                                                      uint64_t cols,
+                                                      uint64_t col,
+                                                      uint2* out_codes,
+                                                      float* out_scale) {
+    const uint8_t* ptr =
+        w.qdata + row * (cols >> 1) + (col >> 1);
+    *out_codes = *reinterpret_cast<const uint2*>(ptr);
+    if constexpr (kNvfp4) {
+        const auto* scales = reinterpret_cast<const uint8_t*>(w.scales);
+        *out_scale =
+            native_decode_e4m3(scales[row * (cols >> 4) + (col >> 4)]);
+    } else {
+        *out_scale = f16_bits_to_f32(
+            w.scales[row * (cols >> 5) + (col >> 5)]);
+    }
+}
+
+struct MoeFragPair {
+    uint2 hi;
+    uint2 lo;
+};
+
+__device__ __forceinline__ uint2 bf16x2_pair_bits(float a, float b,
+                                                  uint2* out_lo) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    const __nv_bfloat162_raw r = h;
+    if (out_lo != nullptr) {
+        const __nv_bfloat162_raw hr = h;
+        const __nv_bfloat16 ha = __ushort_as_bfloat16(hr.x);
+        const __nv_bfloat16 hb = __ushort_as_bfloat16(hr.y);
+        const __nv_bfloat162 l =
+            __floats2bfloat162_rn(a - __bfloat162float(ha),
+                                  b - __bfloat162float(hb));
+        const __nv_bfloat162_raw lr = l;
+        *out_lo = make_uint2(lr.x | (static_cast<unsigned>(lr.y) << 16), 0u);
+    }
+    return make_uint2(r.x | (static_cast<unsigned>(r.y) << 16), 0u);
+}
+
+__device__ __forceinline__ uint2 moe_nvfp4_fragment_fast(uint32_t packed,
+                                                          float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t h0 = 0u, h1 = 0u;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2;\n"
+        "  cvt.rn.bf16x2.e2m1x2 %0, b0; cvt.rn.bf16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1)
+        : "r"(packed));
+    const __nv_bfloat162 hs = __float2bfloat162_rn(scale);
+    const __nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
+    const __nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
+    const __nv_bfloat162_raw ra = p0;
+    const __nv_bfloat162_raw rb = p1;
+    return make_uint2(ra.x | (static_cast<unsigned>(ra.y) << 16),
+                      rb.x | (static_cast<unsigned>(rb.y) << 16));
+#else
+    return nvfp4_fragment(packed, scale);
+#endif
+}
+
+__device__ __forceinline__ uint32_t moe_e4m3_to_bf16x2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t out = 0u;
+    const uint32_t packed = static_cast<uint32_t>(byte) |
+                            (static_cast<uint32_t>(byte) << 8);
+    asm("{ .reg .b16 h; cvt.u16.u32 h, %1; cvt.rn.bf16x2.e4m3x2 %0, h; }"
+        : "=r"(out)
+        : "r"(packed));
+    return out;
+#else
+    const __nv_bfloat162 b = __float2bfloat162_rn(
+        native_decode_e4m3(byte));
+    const __nv_bfloat162_raw r = b;
+    return static_cast<uint32_t>(r.x) |
+           (static_cast<uint32_t>(r.y) << 16);
+#endif
+}
+
+__device__ __forceinline__ uint2 moe_nvfp4_fragment_bf(
+    uint32_t packed, uint32_t scale_bf16x2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t h0 = 0u, h1 = 0u;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2;\n"
+        "  cvt.rn.bf16x2.e2m1x2 %0, b0; cvt.rn.bf16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1)
+        : "r"(packed));
+    const __nv_bfloat162 hs =
+        *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);
+    const __nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
+    const __nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
+    const __nv_bfloat162_raw ra = p0;
+    const __nv_bfloat162_raw rb = p1;
+    return make_uint2(ra.x | (static_cast<unsigned>(ra.y) << 16),
+                      rb.x | (static_cast<unsigned>(rb.y) << 16));
+#else
+    const __nv_bfloat162 sb =
+        *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);
+    return moe_nvfp4_fragment_fast(packed,
+                                   __bfloat162float(__low2bfloat16(sb)));
+#endif
+}
+
+template <bool kNvfp4>
+__device__ __forceinline__ void moe_load_weight_row16_bf(
+    const WeightDesc& w,
+    uint64_t row,
+    uint64_t cols,
+    uint64_t col,
+    uint2* out_codes,
+    uint32_t* out_scale_bf,
+    float* out_scale) {
+    const uint8_t* ptr = w.qdata + row * (cols >> 1) + (col >> 1);
+    *out_codes = *reinterpret_cast<const uint2*>(ptr);
+    if constexpr (kNvfp4) {
+        const auto* scales = reinterpret_cast<const uint8_t*>(w.scales);
+        *out_scale_bf = moe_e4m3_to_bf16x2(
+            scales[row * (cols >> 4) + (col >> 4)]);
+    } else {
+        *out_scale =
+            f16_bits_to_f32(w.scales[row * (cols >> 5) + (col >> 5)]);
+    }
+}
+
+template <bool kNvfp4>
+__device__ __forceinline__ MoeFragPair moe_weight_fragment_split(uint32_t packed,
+                                                                 float scale) {
+    if constexpr (kNvfp4) {
+        return {moe_nvfp4_fragment_fast(packed, scale), make_uint2(0u, 0u)};
+    } else {
+        const uint32_t n0 = packed & 0xFu;
+        const uint32_t n1 = (packed >> 4) & 0xFu;
+        const uint32_t n2 = (packed >> 8) & 0xFu;
+        const uint32_t n3 = (packed >> 12) & 0xFu;
+        const float q0 = static_cast<float>(static_cast<int>(n0 ^ 8u) - 8) * scale;
+        const float q1 = static_cast<float>(static_cast<int>(n1 ^ 8u) - 8) * scale;
+        const float q2 = static_cast<float>(static_cast<int>(n2 ^ 8u) - 8) * scale;
+        const float q3 = static_cast<float>(static_cast<int>(n3 ^ 8u) - 8) * scale;
+        uint2 lo0 = make_uint2(0u, 0u), lo1 = make_uint2(0u, 0u);
+        const uint2 hi0 = bf16x2_pair_bits(q0, q1, &lo0);
+        const uint2 hi1 = bf16x2_pair_bits(q2, q3, &lo1);
+        return {make_uint2(hi0.x, hi1.x), make_uint2(lo0.x, lo1.x)};
+    }
+}
+
+__device__ __forceinline__ void moe_mid_bf16_split(const float* ptr,
+                                                   uint2* out_hi,
+                                                   uint2* out_lo) {
+    const float4 v = *reinterpret_cast<const float4*>(ptr);
+    uint2 lo0 = make_uint2(0u, 0u), lo1 = make_uint2(0u, 0u);
+    const uint2 hi0 = bf16x2_pair_bits(v.x, v.y, &lo0);
+    const uint2 hi1 = bf16x2_pair_bits(v.z, v.w, &lo1);
+    *out_hi = make_uint2(hi0.x, hi1.x);
+    *out_lo = make_uint2(lo0.x, lo1.x);
+}
+
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles, bool kSkipInvalid,
+          bool kTokenIndexedMid = false>
+__device__ __forceinline__ void moe_gate_up_mma_compute(
+    const __nv_bfloat16* __restrict__ hidden,
+    const WeightDesc& weight,
+    uint64_t rows,
+    uint64_t k,
+    uint64_t channel_base,
+    const uint32_t* __restrict__ keys,
+    uint64_t count,
+    uint64_t slots,
+    float* __restrict__ mid,
+    uint64_t max_intermediate,
+    uint32_t* tile_keys,
+    uint32_t* tile_tokens,
+    float* scratch_g,
+    float* scratch_u) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int kTileRows = kTokenTiles * 8;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row_lane = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    const float out_scale = kNvfp4 ? weight.global_scale : 1.0f;
+    for (uint64_t tile_base = 0; tile_base < count;
+         tile_base += kTileRows) {
+        const uint64_t remaining = count - tile_base;
+        const int tile_count =
+            remaining < static_cast<uint64_t>(kTileRows)
+                ? static_cast<int>(remaining)
+                : kTileRows;
+        const int active_tiles = (tile_count + 7) >> 3;
+        if (threadIdx.x < kTileRows) {
+            uint32_t key = 0u;
+            uint32_t token = 0u;
+            if (static_cast<int>(threadIdx.x) < tile_count) {
+                key = keys[tile_base + threadIdx.x];
+                token = static_cast<uint32_t>(
+                    static_cast<uint64_t>(key) / slots);
+            }
+            tile_keys[threadIdx.x] = key;
+            tile_tokens[threadIdx.x] = token;
+        }
+        __syncthreads();
+        float dg[kChannelGroups][kTokenTiles][4] = {};
+        float du[kChannelGroups][kTokenTiles][4] = {};
+        const __nv_bfloat16* xbase[kTokenTiles];
+        [[maybe_unused]] bool valid_col[kTokenTiles];
+#pragma unroll
+        for (int t = 0; t < kTokenTiles; ++t) {
+            xbase[t] =
+                hidden + static_cast<uint64_t>(tile_tokens[t * 8 + row_lane]) *
+                             k;
+            if constexpr (kSkipInvalid) {
+                valid_col[t] =
+                    (static_cast<int>(t * 8 + row_lane) < tile_count);
+            }
+        }
+        for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
+            uint2 qg0[kChannelGroups], qg1[kChannelGroups];
+            uint2 qu0[kChannelGroups], qu1[kChannelGroups];
+            float sg0[kChannelGroups], sg1[kChannelGroups];
+            float su0[kChannelGroups], su1[kChannelGroups];
+            uint32_t sg0b[kChannelGroups], sg1b[kChannelGroups];
+            uint32_t su0b[kChannelGroups], su1b[kChannelGroups];
+#pragma unroll
+            for (int c = 0; c < kChannelGroups; ++c) {
+                const uint64_t rbase = channel_base + c * 16 + row_lane;
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase, k, col, &qg0[c], &sg0b[c], &sg0[c]);
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase + 8, k, col, &qg1[c], &sg1b[c], &sg1[c]);
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rows + rbase, k, col, &qu0[c], &su0b[c], &su0[c]);
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rows + rbase + 8, k, col, &qu1[c], &su1b[c],
+                    &su1[c]);
+            }
+#pragma unroll
+            for (int slice = 0; slice < 4; ++slice) {
+                const unsigned shift = (slice & 1) * 16;
+                const bool upper = slice >= 2;
+                MoeFragPair lgf[kChannelGroups], hgf[kChannelGroups];
+                MoeFragPair luf[kChannelGroups], huf[kChannelGroups];
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+                    const uint32_t gx0 =
+                        (upper ? qg0[c].y : qg0[c].x) >> shift;
+                    const uint32_t gx1 =
+                        (upper ? qg1[c].y : qg1[c].x) >> shift;
+                    const uint32_t ux0 =
+                        (upper ? qu0[c].y : qu0[c].x) >> shift;
+                    const uint32_t ux1 =
+                        (upper ? qu1[c].y : qu1[c].x) >> shift;
+                    if constexpr (kNvfp4) {
+                        lgf[c] = {moe_nvfp4_fragment_bf(gx0 & 0xFFFFu, sg0b[c]),
+                                  make_uint2(0u, 0u)};
+                        hgf[c] = {moe_nvfp4_fragment_bf(gx1 & 0xFFFFu, sg1b[c]),
+                                  make_uint2(0u, 0u)};
+                        luf[c] = {moe_nvfp4_fragment_bf(ux0 & 0xFFFFu, su0b[c]),
+                                  make_uint2(0u, 0u)};
+                        huf[c] = {moe_nvfp4_fragment_bf(ux1 & 0xFFFFu, su1b[c]),
+                                  make_uint2(0u, 0u)};
+                    } else {
+                        lgf[c] = moe_weight_fragment_split<kNvfp4>(gx0 & 0xFFFFu, sg0[c]);
+                        hgf[c] = moe_weight_fragment_split<kNvfp4>(gx1 & 0xFFFFu, sg1[c]);
+                        luf[c] = moe_weight_fragment_split<kNvfp4>(ux0 & 0xFFFFu, su0[c]);
+                        huf[c] = moe_weight_fragment_split<kNvfp4>(ux1 & 0xFFFFu, su1[c]);
+                    }
+                }
+                const uint64_t act_col =
+                    col + static_cast<uint64_t>(slice) * 4;
+#pragma unroll
+                for (int t = 0; t < kTokenTiles; ++t) {
+                    if (t < active_tiles) {
+                        uint2 act;
+                        if constexpr (kSkipInvalid) {
+                            act = make_uint2(0u, 0u);
+                            if (valid_col[t]) {
+                                act = *reinterpret_cast<const uint2*>(
+                                    xbase[t] + act_col);
+                            }
+                        } else {
+                            act = *reinterpret_cast<const uint2*>(
+                                xbase[t] + act_col);
+                        }
+#pragma unroll
+                        for (int c = 0; c < kChannelGroups; ++c) {
+                            mma_bf16_m16n8k16(dg[c][t], lgf[c].hi, hgf[c].hi, act);
+                            mma_bf16_m16n8k16(du[c][t], luf[c].hi, huf[c].hi, act);
+                            if constexpr (!kNvfp4) {
+                                mma_bf16_m16n8k16(dg[c][t], lgf[c].lo, hgf[c].lo, act);
+                                mma_bf16_m16n8k16(du[c][t], luf[c].lo, huf[c].lo, act);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kTokenTiles; ++t) {
+            if (t < active_tiles) {
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        scratch_g[warp * 128 + j * 32 + lane] = dg[c][t][j];
+                        scratch_u[warp * 128 + j * 32 + lane] = du[c][t][j];
+                    }
+                    __syncthreads();
+                    if (warp < 4) {
+                        const unsigned j = warp;
+                        const unsigned pos = t * 8 + pair * 2 + (j & 1);
+                        if (pos < static_cast<unsigned>(tile_count)) {
+                            const uint32_t key = tile_keys[pos];
+                            const uint32_t token = tile_tokens[pos];
+                            const uint64_t row_index =
+                                kTokenIndexedMid
+                                    ? static_cast<uint64_t>(token)
+                                    : static_cast<uint64_t>(key);
+                            const uint64_t channel =
+                                channel_base + c * 16 + row_lane +
+                                (j >= 2 ? 8 : 0);
+                            float gate = 0.0f;
+                            float up = 0.0f;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                gate += scratch_g[(2 * i) * 128 + j * 32 + lane] +
+                                        scratch_g[(2 * i + 1) * 128 + j * 32 + lane];
+                                up += scratch_u[(2 * i) * 128 + j * 32 + lane] +
+                                      scratch_u[(2 * i + 1) * 128 + j * 32 + lane];
+                            }
+                            gate *= out_scale;
+                            up *= out_scale;
+                            mid[row_index * max_intermediate +
+                                channel] =
+                                moe_fast_silu_f32(gate) * up;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+#endif
+}
+
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles, bool kSkipInvalid,
+          bool kTokenIndexedMid = false>
+__device__ __forceinline__ void moe_down_mma_compute(
+    const WeightDesc& weight,
+    uint64_t rows,
+    uint64_t k,
+    uint64_t channel_base,
+    const uint32_t* __restrict__ keys,
+    uint64_t count,
+    uint64_t slots,
+    const float* __restrict__ mid,
+    uint64_t max_intermediate,
+    float* __restrict__ partial,
+    uint64_t hidden_size,
+    uint32_t* tile_keys,
+    uint32_t* tile_tokens,
+    float* scratch) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int kTileRows = kTokenTiles * 8;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row_lane = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    const float out_scale = kNvfp4 ? weight.global_scale : 1.0f;
+    for (uint64_t tile_base = 0; tile_base < count;
+         tile_base += kTileRows) {
+        const uint64_t remaining = count - tile_base;
+        const int tile_count =
+            remaining < static_cast<uint64_t>(kTileRows)
+                ? static_cast<int>(remaining)
+                : kTileRows;
+        const int active_tiles = (tile_count + 7) >> 3;
+        if (threadIdx.x < kTileRows) {
+            uint32_t key = 0u;
+            uint32_t token = 0u;
+            if (static_cast<int>(threadIdx.x) < tile_count) {
+                key = keys[tile_base + threadIdx.x];
+                token = static_cast<uint32_t>(
+                    static_cast<uint64_t>(key) / slots);
+            }
+            tile_keys[threadIdx.x] = key;
+            tile_tokens[threadIdx.x] = token;
+        }
+        __syncthreads();
+        float d[kChannelGroups][kTokenTiles][4] = {};
+        const float* mbase[kTokenTiles];
+        [[maybe_unused]] bool valid_col[kTokenTiles];
+#pragma unroll
+        for (int t = 0; t < kTokenTiles; ++t) {
+            const uint32_t key = tile_keys[t * 8 + row_lane];
+            const uint32_t token = tile_tokens[t * 8 + row_lane];
+            const uint64_t row_index =
+                kTokenIndexedMid ? static_cast<uint64_t>(token)
+                                 : static_cast<uint64_t>(key);
+            mbase[t] = mid + row_index * max_intermediate;
+            if constexpr (kSkipInvalid) {
+                valid_col[t] =
+                    (static_cast<int>(t * 8 + row_lane) < tile_count);
+            }
+        }
+        (void)rows;
+        for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
+            uint2 q0[kChannelGroups], q1[kChannelGroups];
+            float s0[kChannelGroups], s1[kChannelGroups];
+            uint32_t s0b[kChannelGroups], s1b[kChannelGroups];
+#pragma unroll
+            for (int c = 0; c < kChannelGroups; ++c) {
+                const uint64_t rbase = channel_base + c * 16 + row_lane;
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase, k, col, &q0[c], &s0b[c], &s0[c]);
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase + 8, k, col, &q1[c], &s1b[c], &s1[c]);
+            }
+#pragma unroll 1
+            for (int slice = 0; slice < 4; ++slice) {
+                const unsigned shift = (slice & 1) * 16;
+                const bool upper = slice >= 2;
+                MoeFragPair lf[kChannelGroups], hf[kChannelGroups];
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+                    const uint32_t x0 = (upper ? q0[c].y : q0[c].x) >> shift;
+                    const uint32_t x1 = (upper ? q1[c].y : q1[c].x) >> shift;
+                    if constexpr (kNvfp4) {
+                        lf[c] = {moe_nvfp4_fragment_bf(x0 & 0xFFFFu, s0b[c]),
+                                 make_uint2(0u, 0u)};
+                        hf[c] = {moe_nvfp4_fragment_bf(x1 & 0xFFFFu, s1b[c]),
+                                 make_uint2(0u, 0u)};
+                    } else {
+                        lf[c] = moe_weight_fragment_split<kNvfp4>(x0 & 0xFFFFu, s0[c]);
+                        hf[c] = moe_weight_fragment_split<kNvfp4>(x1 & 0xFFFFu, s1[c]);
+                    }
+                }
+                const uint64_t act_col =
+                    col + static_cast<uint64_t>(slice) * 4;
+#pragma unroll
+                for (int t = 0; t < kTokenTiles; ++t) {
+                    if (t < active_tiles) {
+                        uint2 act_hi, act_lo;
+                        if constexpr (kSkipInvalid) {
+                            act_hi = make_uint2(0u, 0u);
+                            act_lo = make_uint2(0u, 0u);
+                            if (valid_col[t]) {
+                                moe_mid_bf16_split(mbase[t] + act_col, &act_hi,
+                                                   &act_lo);
+                            }
+                        } else {
+                            moe_mid_bf16_split(mbase[t] + act_col, &act_hi,
+                                               &act_lo);
+                        }
+#pragma unroll
+                        for (int c = 0; c < kChannelGroups; ++c) {
+                            mma_bf16_m16n8k16(d[c][t], lf[c].hi, hf[c].hi, act_hi);
+                            mma_bf16_m16n8k16(d[c][t], lf[c].hi, hf[c].hi, act_lo);
+                            if constexpr (!kNvfp4) {
+                                mma_bf16_m16n8k16(d[c][t], lf[c].lo, hf[c].lo, act_hi);
+                                mma_bf16_m16n8k16(d[c][t], lf[c].lo, hf[c].lo, act_lo);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kTokenTiles; ++t) {
+            if (t < active_tiles) {
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        scratch[warp * 128 + j * 32 + lane] = d[c][t][j];
+                    }
+                    __syncthreads();
+                    if (warp < 4) {
+                        const unsigned j = warp;
+                        const unsigned pos = t * 8 + pair * 2 + (j & 1);
+                        if (pos < static_cast<unsigned>(tile_count)) {
+                            const uint32_t key = tile_keys[pos];
+                            const uint64_t channel =
+                                channel_base + c * 16 + row_lane +
+                                (j >= 2 ? 8 : 0);
+                            float sum = 0.0f;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                sum += scratch[(2 * i) * 128 + j * 32 + lane] +
+                                       scratch[(2 * i + 1) * 128 + j * 32 + lane];
+                            }
+                            partial[static_cast<uint64_t>(key) * hidden_size +
+                                    channel] = sum * out_scale;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+#endif
+}
+
+
+template <bool kNvfp4, int kChannelGroups, bool kSkipInvalid>
+__device__ __forceinline__ void moe_down_mma_small_combined(
+    const WeightDesc& weight,
+    uint64_t rows,
+    uint64_t k,
+    uint64_t channel_base,
+    const uint32_t* __restrict__ keys,
+    uint64_t count,
+    uint64_t slots,
+    const float* __restrict__ mid,
+    uint64_t max_intermediate,
+    float* __restrict__ partial,
+    uint64_t hidden_size,
+    uint32_t* tile_keys,
+    uint32_t* tile_tokens,
+    float* scratch) {
+#if __CUDA_ARCH__ >= 800
+    (void)rows;
+    constexpr int kTileRows = 8;
+    constexpr int kScratchPerC = 8 * 4 * 32;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row_lane = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    const float out_scale = kNvfp4 ? weight.global_scale : 1.0f;
+    for (uint64_t tile_base = 0; tile_base < count;
+         tile_base += kTileRows) {
+        const uint64_t remaining = count - tile_base;
+        const int tile_count =
+            remaining < static_cast<uint64_t>(kTileRows)
+                ? static_cast<int>(remaining)
+                : kTileRows;
+        const int active_tiles = 1;
+        if (threadIdx.x < kTileRows) {
+            uint32_t key = 0u;
+            uint32_t token = 0u;
+            if (static_cast<int>(threadIdx.x) < tile_count) {
+                key = keys[tile_base + threadIdx.x];
+                token = static_cast<uint32_t>(
+                    static_cast<uint64_t>(key) / slots);
+            }
+            tile_keys[threadIdx.x] = key;
+            tile_tokens[threadIdx.x] = token;
+        }
+        __syncthreads();
+        float d[kChannelGroups][4] = {};
+        const float* mbase =
+            mid + static_cast<uint64_t>(tile_keys[row_lane]) * max_intermediate;
+        const bool valid_col = (static_cast<int>(row_lane) < tile_count);
+        for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
+            uint2 q0[kChannelGroups], q1[kChannelGroups];
+            float s0[kChannelGroups], s1[kChannelGroups];
+            uint32_t s0b[kChannelGroups], s1b[kChannelGroups];
+#pragma unroll
+            for (int c = 0; c < kChannelGroups; ++c) {
+                const uint64_t rbase = channel_base + c * 16 + row_lane;
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase, k, col, &q0[c], &s0b[c], &s0[c]);
+                moe_load_weight_row16_bf<kNvfp4>(
+                    weight, rbase + 8, k, col, &q1[c], &s1b[c], &s1[c]);
+            }
+#pragma unroll 1
+            for (int slice = 0; slice < 4; ++slice) {
+                const unsigned shift = (slice & 1) * 16;
+                const bool upper = slice >= 2;
+                uint2 lf[kChannelGroups], hf[kChannelGroups];
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+                    const uint32_t x0 = (upper ? q0[c].y : q0[c].x) >> shift;
+                    const uint32_t x1 = (upper ? q1[c].y : q1[c].x) >> shift;
+                    if constexpr (kNvfp4) {
+                        lf[c] = moe_nvfp4_fragment_bf(x0 & 0xFFFFu, s0b[c]);
+                        hf[c] = moe_nvfp4_fragment_bf(x1 & 0xFFFFu, s1b[c]);
+                    } else {
+                        lf[c] = moe_weight_fragment_split<kNvfp4>(x0 & 0xFFFFu, s0[c]).hi;
+                        hf[c] = moe_weight_fragment_split<kNvfp4>(x1 & 0xFFFFu, s1[c]).hi;
+                    }
+                }
+                const uint64_t act_col =
+                    col + static_cast<uint64_t>(slice) * 4;
+                uint2 act_hi = make_uint2(0u, 0u);
+                uint2 act_lo = make_uint2(0u, 0u);
+                if constexpr (kSkipInvalid) {
+                    if (valid_col) {
+                        moe_mid_bf16_split(mbase + act_col, &act_hi, &act_lo);
+                    }
+                } else {
+                    moe_mid_bf16_split(mbase + act_col, &act_hi, &act_lo);
+                }
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+                    mma_bf16_m16n8k16(d[c], lf[c], hf[c], act_hi);
+                    mma_bf16_m16n8k16(d[c], lf[c], hf[c], act_lo);
+                    if constexpr (!kNvfp4) {
+                        const MoeFragPair lfp = moe_weight_fragment_split<kNvfp4>(
+                            ((upper ? q0[c].y : q0[c].x) >> shift) & 0xFFFFu, s0[c]);
+                        const MoeFragPair hfp = moe_weight_fragment_split<kNvfp4>(
+                            ((upper ? q1[c].y : q1[c].x) >> shift) & 0xFFFFu, s1[c]);
+                        mma_bf16_m16n8k16(d[c], lfp.lo, hfp.lo, act_hi);
+                        mma_bf16_m16n8k16(d[c], lfp.lo, hfp.lo, act_lo);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < kChannelGroups; ++c) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                scratch[c * kScratchPerC + warp * 128 + j * 32 + lane] = d[c][j];
+            }
+        }
+        __syncthreads();
+        if (warp < 4) {
+            const unsigned j = warp;
+            const unsigned pos = pair * 2 + (j & 1);
+            if (pos < static_cast<unsigned>(tile_count)) {
+                const uint32_t key = tile_keys[pos];
+#pragma unroll
+                for (int c = 0; c < kChannelGroups; ++c) {
+                    const uint64_t channel =
+                        channel_base + c * 16 + row_lane + (j >= 2 ? 8 : 0);
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        sum += scratch[c * kScratchPerC + (2 * i) * 128 +
+                                       j * 32 + lane] +
+                               scratch[c * kScratchPerC + (2 * i + 1) * 128 +
+                                       j * 32 + lane];
+                    }
+                    partial[static_cast<uint64_t>(key) * hidden_size + channel] =
+                        sum * out_scale;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles>
+__global__ __launch_bounds__(256, 2) void moe_cached_gate_up_grouped_mma_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ expert_slots,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    float* __restrict__ mid,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t group_idx = blockIdx.x;
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (group_idx >= num_experts || slots == 0 ||
+        channel_base + 16 * kChannelGroups > intermediate) {
+        return;
+    }
+    const uint32_t slot = expert_slots[group_idx];
+    if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+        return;
+    }
+    const uint64_t begin = offsets[group_idx];
+    const uint64_t count = offsets[group_idx + 1] - begin;
+    if (count == 0) {
+        return;
+    }
+    const WeightDesc weight = make_pool_weight_desc(pool, slot, true);
+    __shared__ uint32_t tile_keys[kTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kTokenTiles * 8];
+    __shared__ float scratch_g[8 * 4 * 32];
+    __shared__ float scratch_u[8 * 4 * 32];
+    moe_gate_up_mma_compute<kNvfp4, kChannelGroups, kTokenTiles, false>(
+        hidden, weight, intermediate, hidden_size, channel_base,
+        assignments + begin, count, slots, mid, max_intermediate,
+        tile_keys, tile_tokens, scratch_g, scratch_u);
+}
+
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles>
+__global__ __launch_bounds__(256, 2) void moe_cached_shared_gate_up_grouped_mma_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    WeightDesc shared_gate_up,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    float* __restrict__ mid,
+    uint64_t slots,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (slots == 0 ||
+        channel_base + 16 * kChannelGroups > shared_intermediate) {
+        return;
+    }
+    const uint64_t begin = offsets[0];
+    const uint64_t count = offsets[1] - begin;
+    if (count == 0) {
+        return;
+    }
+    __shared__ uint32_t tile_keys[kTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kTokenTiles * 8];
+    __shared__ float scratch_g[8 * 4 * 32];
+    __shared__ float scratch_u[8 * 4 * 32];
+    moe_gate_up_mma_compute<kNvfp4, kChannelGroups, kTokenTiles, false>(
+        hidden, shared_gate_up, shared_intermediate, hidden_size,
+        channel_base, assignments + begin, count, slots, mid,
+        max_intermediate, tile_keys, tile_tokens, scratch_g, scratch_u);
+}
+
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles>
+__global__ __launch_bounds__(256, 2) void moe_cached_down_grouped_mma_kernel(
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ expert_slots,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t group_idx = blockIdx.x;
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (group_idx >= num_experts || slots == 0 ||
+        channel_base + 16 * kChannelGroups > hidden_size ||
+        intermediate % 64 != 0) {
+        return;
+    }
+    const uint32_t slot = expert_slots[group_idx];
+    if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+        return;
+    }
+    const uint64_t begin = offsets[group_idx];
+    const uint64_t count = offsets[group_idx + 1] - begin;
+    if (count == 0) {
+        return;
+    }
+    const WeightDesc weight = make_pool_weight_desc(pool, slot, false);
+    __shared__ uint32_t tile_keys[kTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kTokenTiles * 8];
+    __shared__ float scratch[8 * 4 * 32];
+    moe_down_mma_compute<kNvfp4, kChannelGroups, kTokenTiles, false>(
+        weight, hidden_size, intermediate, channel_base,
+        assignments + begin, count, slots, mid, max_intermediate, partial,
+        hidden_size, tile_keys, tile_tokens, scratch);
+}
+
+template <bool kNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 2) void moe_cached_shared_down_grouped_mma_kernel(
+    WeightDesc shared_down,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t slots,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (slots == 0 ||
+        channel_base + 16 * kChannelGroups > hidden_size ||
+        shared_intermediate % 64 != 0) {
+        return;
+    }
+    const uint64_t begin = offsets[0];
+    const uint64_t count = offsets[1] - begin;
+    if (count == 0) {
+        return;
+    }
+    __shared__ uint32_t tile_keys[kMoeMmaPrefillTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaPrefillTokenTiles * 8];
+    __shared__ float scratch[8 * 4 * 32];
+    moe_down_mma_compute<kNvfp4, kChannelGroups, kMoeMmaPrefillTokenTiles, false>(
+        shared_down, hidden_size, shared_intermediate, channel_base,
+        assignments + begin, count, slots, mid, max_intermediate, partial,
+        hidden_size, tile_keys, tile_tokens, scratch);
+}
+
+/* Fast shared-expert helpers for the fused path: launch_gemm_quantized
+ * computes the W4 gate_up projection into the chunk's output buffer (safe
+ * scratch until the final reduce), this kernel applies silu(gate)*up into a
+ * BF16 shared-mid buffer, and the down GEMM output is scattered into the
+ * slot-strided partial rows consumed by the shared reduce slot. */
+__global__ void moe_shared_gate_up_silu_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    __nv_bfloat16* __restrict__ mid, uint64_t tokens,
+    uint64_t intermediate) {
+    const size_t total = static_cast<size_t>(tokens * intermediate);
+    const size_t stride =
+        static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index =
+             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += stride) {
+        const uint64_t token = static_cast<uint64_t>(index) / intermediate;
+        const uint64_t i = static_cast<uint64_t>(index) -
+                           token * intermediate;
+        const __nv_bfloat16* row = gate_up + token * (2 * intermediate);
+        const float gate = __bfloat162float(row[i]);
+        const float up = __bfloat162float(row[intermediate + i]);
+        mid[token * intermediate + i] =
+            __float2bfloat16_rn(moe_fast_silu_f32(gate) * up);
+    }
+}
+
+__global__ void moe_shared_down_scatter_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src, float* __restrict__ partial,
+    uint64_t tokens, uint64_t slots, uint64_t top_k, uint64_t hidden) {
+    const size_t quads = static_cast<size_t>((tokens * hidden) / 4);
+    const size_t stride =
+        static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index =
+             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < quads; index += stride) {
+        const size_t base = index * 4;
+        const uint64_t token = static_cast<uint64_t>(base) / hidden;
+        const uint64_t col = static_cast<uint64_t>(base) -
+                             token * hidden;
+        const uint2 packed =
+            *reinterpret_cast<const uint2*>(src + base);
+        const __nv_bfloat16* vals = reinterpret_cast<const __nv_bfloat16*>(&packed);
+        float4 out;
+        out.x = __bfloat162float(vals[0]);
+        out.y = __bfloat162float(vals[1]);
+        out.z = __bfloat162float(vals[2]);
+        out.w = __bfloat162float(vals[3]);
+        *reinterpret_cast<float4*>(
+            partial + (token * slots + top_k) * hidden + col) = out;
+    }
+}
+
+/* Token-indexed shared-expert variants used by the fused-mid FP4 path: the
+ * shared expert keeps its own compact [tokens, max_intermediate] FP32 mid
+ * buffer instead of the slot-strided routed layout. */
+template <bool kNvfp4, int kChannelGroups, int kTokenTiles>
+__global__ __launch_bounds__(256, 2) void moe_cached_shared_gate_up_mid_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    WeightDesc shared_gate_up,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    float* __restrict__ mid,
+    uint64_t slots,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (slots == 0 ||
+        channel_base + 16 * kChannelGroups > shared_intermediate) {
+        return;
+    }
+    const uint64_t begin = offsets[0];
+    const uint64_t count = offsets[1] - begin;
+    if (count == 0) {
+        return;
+    }
+    __shared__ uint32_t tile_keys[kTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kTokenTiles * 8];
+    __shared__ float scratch_g[8 * 4 * 32];
+    __shared__ float scratch_u[8 * 4 * 32];
+    moe_gate_up_mma_compute<kNvfp4, kChannelGroups, kTokenTiles, false, true>(
+        hidden, shared_gate_up, shared_intermediate, hidden_size,
+        channel_base, assignments + begin, count, slots, mid,
+        max_intermediate, tile_keys, tile_tokens, scratch_g, scratch_u);
+}
+
+template <bool kNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 2) void moe_cached_shared_down_mid_kernel(
+    WeightDesc shared_down,
+    const uint32_t* __restrict__ assignments,
+    const uint32_t* __restrict__ offsets,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t slots,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (slots == 0 ||
+        channel_base + 16 * kChannelGroups > hidden_size ||
+        shared_intermediate % 64 != 0) {
+        return;
+    }
+    const uint64_t begin = offsets[0];
+    const uint64_t count = offsets[1] - begin;
+    if (count == 0) {
+        return;
+    }
+    __shared__ uint32_t tile_keys[kMoeMmaPrefillTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaPrefillTokenTiles * 8];
+    __shared__ float scratch[8 * 4 * 32];
+    moe_down_mma_compute<kNvfp4, kChannelGroups, kMoeMmaPrefillTokenTiles,
+                         false, true>(
+        shared_down, hidden_size, shared_intermediate, channel_base,
+        assignments + begin, count, slots, mid, max_intermediate, partial,
+        hidden_size, tile_keys, tile_tokens, scratch);
+}
+
+/* Small-batch (decode/verify) grouped-by-expert MMA kernels. Grid.x lists
+ * flattened routing assignments plus an optional shared-expert slot. The
+ * first assignment for each expert owns all tokens selecting it. */
+template <bool kRoutedNvfp4, bool kSharedNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 3) void moe_cached_small_gate_up_mma_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ selected_idx,
+    const uint32_t* __restrict__ expert_slots,
+    WeightDesc shared_gate_up,
+    WeightDesc shared_gate_weight,
+    int has_shared,
+    int has_shared_gate_weight,
+    float* __restrict__ mid,
+    float* __restrict__ shared_scale,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t flat = blockIdx.x;
+    const uint64_t routed_assignments = tokens * top_k;
+    const bool shared_group = flat >= routed_assignments;
+    const uint64_t channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    const uint64_t rows = shared_group ? shared_intermediate : intermediate;
+    if (channel_base + 16 * kChannelGroups > rows || slots == 0) {
+        return;
+    }
+    uint32_t slot = 0u;
+    if (shared_group) {
+        if (has_shared == 0 || flat != routed_assignments) {
+            return;
+        }
+    } else {
+        if (flat >= routed_assignments) {
+            return;
+        }
+        const uint32_t expert = selected_idx[flat];
+        if (expert >= num_experts) {
+            return;
+        }
+        slot = expert_slots[expert];
+        if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+            return;
+        }
+    }
+    __shared__ uint32_t local_keys[kMoeSmallMaxAssignments];
+    __shared__ uint32_t local_count;
+    __shared__ uint32_t owner_flat;
+    __shared__ uint32_t tile_keys[kMoeMmaSmallTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaSmallTokenTiles * 8];
+    __shared__ float scratch_g[8 * 4 * 32];
+    __shared__ float scratch_u[8 * 4 * 32];
+    if (threadIdx.x == 0) {
+        local_count = 0;
+        owner_flat = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    if (shared_group) {
+        if (threadIdx.x < tokens) {
+            const uint32_t pos = atomicAdd(&local_count, 1u);
+            if (pos < kMoeSmallMaxAssignments) {
+                local_keys[pos] =
+                    static_cast<uint32_t>(threadIdx.x * slots + top_k);
+            }
+        }
+        __syncthreads();
+    } else {
+        const uint64_t total = tokens * top_k;
+        if (threadIdx.x < total) {
+            const uint32_t expert = selected_idx[flat];
+            if (selected_idx[threadIdx.x] == expert) {
+                atomicMin(&owner_flat, threadIdx.x);
+                const uint32_t pos = atomicAdd(&local_count, 1u);
+                if (pos < kMoeSmallMaxAssignments) {
+                    const uint32_t token = static_cast<uint32_t>(
+                        static_cast<uint64_t>(threadIdx.x) / top_k);
+                    const uint32_t rank = static_cast<uint32_t>(
+                        static_cast<uint64_t>(threadIdx.x) -
+                        static_cast<uint64_t>(token) * top_k);
+                    local_keys[pos] = token * static_cast<uint32_t>(slots) +
+                                      rank;
+                }
+            }
+        }
+        __syncthreads();
+        if (owner_flat != static_cast<uint32_t>(flat)) {
+            return;
+        }
+    }
+    const uint64_t count = local_count < kMoeSmallMaxAssignments
+                               ? local_count
+                               : kMoeSmallMaxAssignments;
+    if (count == 0) {
+        return;
+    }
+    if (shared_group) {
+        moe_gate_up_mma_compute<kSharedNvfp4, kChannelGroups, kMoeMmaSmallTokenTiles, true>(
+            hidden, shared_gate_up, rows, hidden_size, channel_base,
+            local_keys, count, slots, mid, max_intermediate, tile_keys,
+            tile_tokens, scratch_g, scratch_u);
+        if (blockIdx.y == 0 && has_shared_gate_weight != 0) {
+            const unsigned lane = threadIdx.x & 31u;
+            const unsigned warp = threadIdx.x >> 5;
+            for (uint64_t token = warp; token < tokens; token += 8) {
+                const __nv_bfloat16* x = hidden + token * hidden_size;
+                const float dot = warp_dot_weight_row(
+                    shared_gate_weight, 0, hidden_size, x, lane);
+                if (lane == 0) {
+                    shared_scale[token] = moe_fast_sigmoid_f32(dot);
+                }
+            }
+        }
+    } else {
+        const WeightDesc weight =
+            make_pool_weight_desc(pool, slot, true);
+        moe_gate_up_mma_compute<kRoutedNvfp4, kChannelGroups, kMoeMmaSmallTokenTiles, true>(
+            hidden, weight, rows, hidden_size, channel_base, local_keys,
+            count, slots, mid, max_intermediate, tile_keys, tile_tokens,
+            scratch_g, scratch_u);
+    }
+}
+
+template <bool kRoutedNvfp4, bool kSharedNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 3) void moe_cached_small_down_mma_kernel(
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ selected_idx,
+    const uint32_t* __restrict__ expert_slots,
+    WeightDesc shared_down,
+    int has_shared,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t flat = blockIdx.x;
+    const uint64_t routed_assignments = tokens * top_k;
+    const bool shared_group = flat >= routed_assignments;
+    const uint64_t hidden_channel_base =
+        static_cast<uint64_t>(blockIdx.y) * (16 * kChannelGroups);
+    if (hidden_channel_base + 16 * kChannelGroups > hidden_size ||
+        slots == 0) {
+        return;
+    }
+    uint32_t slot = 0u;
+    if (shared_group) {
+        if (has_shared == 0 || flat != routed_assignments ||
+            shared_intermediate % 64 != 0) {
+            return;
+        }
+    } else {
+        if (flat >= routed_assignments || intermediate % 64 != 0) {
+            return;
+        }
+        const uint32_t expert = selected_idx[flat];
+        if (expert >= num_experts) {
+            return;
+        }
+        slot = expert_slots[expert];
+        if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+            return;
+        }
+    }
+    __shared__ uint32_t local_keys[kMoeSmallMaxAssignments];
+    __shared__ uint32_t local_count;
+    __shared__ uint32_t owner_flat;
+    __shared__ uint32_t tile_keys[kMoeMmaSmallTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaSmallTokenTiles * 8];
+    __shared__ float scratch[4 * 8 * 4 * 32];
+    if (threadIdx.x == 0) {
+        local_count = 0;
+        owner_flat = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    if (shared_group) {
+        if (threadIdx.x < tokens) {
+            const uint32_t pos = atomicAdd(&local_count, 1u);
+            if (pos < kMoeSmallMaxAssignments) {
+                local_keys[pos] =
+                    static_cast<uint32_t>(threadIdx.x * slots + top_k);
+            }
+        }
+        __syncthreads();
+    } else {
+        const uint64_t total = tokens * top_k;
+        if (threadIdx.x < total) {
+            const uint32_t expert = selected_idx[flat];
+            if (selected_idx[threadIdx.x] == expert) {
+                atomicMin(&owner_flat, threadIdx.x);
+                const uint32_t pos = atomicAdd(&local_count, 1u);
+                if (pos < kMoeSmallMaxAssignments) {
+                    const uint32_t token = static_cast<uint32_t>(
+                        static_cast<uint64_t>(threadIdx.x) / top_k);
+                    const uint32_t rank = static_cast<uint32_t>(
+                        static_cast<uint64_t>(threadIdx.x) -
+                        static_cast<uint64_t>(token) * top_k);
+                    local_keys[pos] = token * static_cast<uint32_t>(slots) +
+                                      rank;
+                }
+            }
+        }
+        __syncthreads();
+        if (owner_flat != static_cast<uint32_t>(flat)) {
+            return;
+        }
+    }
+    const uint64_t count = local_count < kMoeSmallMaxAssignments
+                               ? local_count
+                               : kMoeSmallMaxAssignments;
+    if (count == 0) {
+        return;
+    }
+    if (shared_group) {
+        moe_down_mma_small_combined<kSharedNvfp4, kChannelGroups, true>(
+            shared_down, hidden_size, shared_intermediate,
+            hidden_channel_base, local_keys, count, slots, mid,
+            max_intermediate, partial, hidden_size, tile_keys, tile_tokens,
+            scratch);
+    } else {
+        const WeightDesc weight =
+            make_pool_weight_desc(pool, slot, false);
+        moe_down_mma_small_combined<kRoutedNvfp4, kChannelGroups, true>(
+            weight, hidden_size, intermediate, hidden_channel_base,
+            local_keys, count, slots, mid, max_intermediate, partial,
+            hidden_size, tile_keys, tile_tokens, scratch);
+    }
+}
+
 template <typename T>
 KestrelStatus launch_moe_cached_typed(
     const T* hidden,
@@ -2860,6 +4831,9 @@ KestrelStatus launch_moe_cached_typed(
     float* partial,
     float* shared_scale,
     uint32_t* group_meta,
+    void* fp4_scratch,
+    int fp4_fused_mid,
+    uint8_t* missing_mask,
     cudaStream_t stream) {
     const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
     const uint64_t rows_per_token =
@@ -2887,6 +4861,20 @@ KestrelStatus launch_moe_cached_typed(
         const float* prob_chunk = selected_prob + base * top_k;
         KestrelStatus status = KESTREL_OK;
         if (grouped) {
+            const size_t group_shared_bytes =
+                2u * static_cast<size_t>(groups) * sizeof(uint32_t);
+            if (fp4_fused_mid != 0 &&
+                group_shared_bytes <= kDefaultDynamicSharedBytes) {
+                moe_fused_group_build_kernel
+                    <<<1, 512, group_shared_bytes, stream>>>(
+                        idx_chunk, expert_slots, offsets, assignments, count,
+                        top_k, slots, num_experts, pool.max_slots, has_shared,
+                        groups);
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+            } else {
             cudaError_t clear_error = cudaMemsetAsync(
                 counts, 0, static_cast<size_t>(groups) * sizeof(uint32_t),
                 stream);
@@ -2918,8 +4906,9 @@ KestrelStatus launch_moe_cached_typed(
             if (status != KESTREL_OK) {
                 return status;
             }
+            }
         }
-        if (has_shared != 0 && has_shared_gate_weight != 0) {
+        if (grouped && has_shared != 0 && has_shared_gate_weight != 0) {
             const unsigned scale_blocks = moe_warp_blocks(count);
             moe_cached_shared_gate_kernel<T>
                 <<<scale_blocks, 128, 0, stream>>>(
@@ -2935,73 +4924,368 @@ KestrelStatus launch_moe_cached_typed(
                 has_shared != 0 && shared_intermediate > intermediate
                     ? shared_intermediate
                     : intermediate;
+            const bool pool_nvfp4 = pool.quant_kind == KESTREL_QUANT_NVFP4;
+            const bool pool_block =
+                pool.quant_kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_gate_ok =
+                has_shared == 0 ||
+                shared_gate_up.kind == KESTREL_QUANT_NVFP4 ||
+                shared_gate_up.kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_down_ok =
+                has_shared == 0 ||
+                shared_down.kind == KESTREL_QUANT_NVFP4 ||
+                shared_down.kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_nvfp4 =
+                has_shared != 0 &&
+                shared_gate_up.kind == KESTREL_QUANT_NVFP4;
+            constexpr uint64_t kGateCG =
+                static_cast<uint64_t>(kMoeMmaPrefillChannelGroups);
+            constexpr uint64_t kDownCG =
+                static_cast<uint64_t>(kMoeMmaDownChannelGroups);
             const bool use_mma =
-                std::is_same_v<T, __nv_bfloat16> &&
-                pool.quant_kind == KESTREL_QUANT_NVFP4 &&
-                nvfp4_mma_build() && intermediate >= 512 &&
-                hidden_size >= 512 && intermediate % 64 == 0 &&
-                hidden_size % 64 == 0 && intermediate % 16 == 0 &&
-                hidden_size % 16 == 0 && num_experts <= 65535u &&
-                intermediate / 16 <= 65535u &&
-                hidden_size / 16 <= 65535u;
+                std::is_same_v<T, __nv_bfloat16> && nvfp4_mma_build() &&
+                (pool_nvfp4 || pool_block) && shared_gate_ok &&
+                shared_down_ok && hidden_size % 64 == 0 &&
+                intermediate % 64 == 0 &&
+                intermediate % (16 * kGateCG) == 0 &&
+                hidden_size % (16 * kDownCG) == 0 &&
+                num_experts <= 65535u &&
+                intermediate / (16 * kGateCG) <= 65535u &&
+                hidden_size / (16 * kDownCG) <= 65535u &&
+                (has_shared == 0 ||
+                 (shared_gate_up.kind == shared_down.kind &&
+                  shared_intermediate % 64 == 0 &&
+                  shared_intermediate % (16 * kGateCG) == 0 &&
+                  shared_intermediate / (16 * kGateCG) <= 65535u));
             const uint64_t warps = kMoeQuantGroupWarps;
             const uint64_t row_blocks = (max_rows + warps - 1) / warps;
             const uint64_t row_pairs = (hidden_size + 1) / 2;
             const uint64_t down_row_blocks = (row_pairs + warps - 1) / warps;
+            const bool fused_mid_path =
+                fp4_fused_mid != 0 && use_mma && pool_nvfp4 &&
+                fp4_scratch != nullptr && fp4_mma_available() &&
+                hidden_size % 128 == 0 && intermediate % 128 == 0 &&
+                max_intermediate % 128 == 0 &&
+                intermediate == max_intermediate &&
+                (!shared_nvfp4 || shared_intermediate % 128 == 0);
+            if (fp4_fused_mid != 0 && !fused_mid_path) {
+                return KESTREL_ERR_INTERNAL;
+            }
+            const bool fused_shared_fp4 = fused_mid_path && shared_nvfp4;
+            const bool fast_shared =
+                fused_mid_path && has_shared != 0 &&
+                shared_gate_up.kind == KESTREL_QUANT_BLOCK_SCALED &&
+                shared_down.kind == shared_gate_up.kind &&
+                shared_intermediate == intermediate &&
+                intermediate == max_intermediate &&
+                (2 * shared_intermediate) <= hidden_size &&
+                (hidden_size % 64) == 0 && (shared_intermediate % 64) == 0 &&
+                (reinterpret_cast<uintptr_t>(hidden_chunk) & 15u) == 0 &&
+                (reinterpret_cast<uintptr_t>(out_chunk) & 15u) == 0 &&
+                (reinterpret_cast<uintptr_t>(shared_gate_up.qdata) & 15u) == 0 &&
+                (reinterpret_cast<uintptr_t>(shared_down.qdata) & 15u) == 0;
+            const bool use_fp4 =
+                !fused_mid_path && fp4_fused_mid == 0 && use_mma &&
+                pool_nvfp4 && fp4_scratch != nullptr &&
+                count > 128 && fp4_mma_available() &&
+                hidden_size % 128 == 0 && intermediate % 128 == 0 &&
+                max_intermediate % 128 == 0 &&
+                intermediate == max_intermediate;
             if (use_mma) {
                 const auto* hidden_bf16 =
                     reinterpret_cast<const __nv_bfloat16*>(hidden_chunk);
+                auto* out_bf16 = reinterpret_cast<__nv_bfloat16*>(out_chunk);
                 const dim3 gate_grid(
                     static_cast<unsigned>(num_experts),
-                    static_cast<unsigned>(intermediate / 16));
-                moe_cached_gate_up_grouped_nvfp4_mma
-                    <<<gate_grid, 256, 0, stream>>>(
-                        hidden_bf16, pool, expert_slots, assignments, offsets,
-                        mid, num_experts, top_k, slots, intermediate,
-                        hidden_size, max_intermediate);
-                status = check_kernel_launch();
-                if (status != KESTREL_OK) {
-                    return status;
-                }
+                    static_cast<unsigned>(intermediate / (16 * kGateCG)));
                 const dim3 down_grid(
                     static_cast<unsigned>(num_experts),
-                    static_cast<unsigned>(hidden_size / 16));
-                moe_cached_down_grouped_nvfp4_mma
-                    <<<down_grid, 256, 0, stream>>>(
-                        pool, expert_slots, assignments, offsets, mid, partial,
-                        num_experts, slots, intermediate, hidden_size,
+                    static_cast<unsigned>(hidden_size / (16 * kDownCG)));
+                Fp4MoeScratchLayout fp4{};
+                Fp4MoeFusedScratchLayout fused_fp4{};
+                if (fused_mid_path) {
+                    fused_fp4 = fp4_moe_fused_scratch_layout(
+                        fp4_scratch, count, slots, hidden_size,
                         max_intermediate);
-                status = check_kernel_launch();
-                if (status != KESTREL_OK) {
-                    return status;
-                }
-                if (has_shared != 0) {
-                    const uint64_t shared_work = row_blocks;
-                    const unsigned shared_gate_blocks =
-                        shared_work > 65535u ? 65535u
-                                             : static_cast<unsigned>(shared_work);
-                    moe_cached_gate_up_grouped_kernel<T>
-                        <<<shared_gate_blocks, kMoeQuantGroupThreads, 0,
-                           stream>>>(
-                            hidden_chunk, pool, expert_slots, shared_gate_up,
-                            has_shared, assignments, offsets + num_experts, mid,
-                            0, top_k, intermediate, shared_intermediate,
-                            hidden_size, max_intermediate);
+                    status = launch_fp4_quantize_activations(
+                        hidden_bf16, KESTREL_DTYPE_BF16,
+                        fused_fp4.hidden_codes, fused_fp4.hidden_scales,
+                        fused_fp4.hidden_globals, count, hidden_size, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                    status = launch_fp4_moe_gate_up_grouped_quant(
+                        fused_fp4.hidden_codes, fused_fp4.hidden_scales,
+                        fused_fp4.hidden_globals, pool, expert_slots,
+                        assignments, offsets,
+                        fused_shared_fp4 ? shared_gate_up : WeightDesc{},
+                        fused_shared_fp4 ? 1 : 0, count, num_experts, top_k,
+                        slots, intermediate, shared_intermediate, hidden_size,
+                        max_intermediate, fused_fp4.mid_codes,
+                        fused_fp4.mid_group_max, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                    status = launch_fp4_moe_mid_finalize(
+                        fused_fp4.mid_group_max, fused_fp4.mid_scales,
+                        fused_fp4.mid_globals, count, slots, top_k,
+                        shared_intermediate, max_intermediate,
+                        fused_shared_fp4 ? 1 : 0, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                } else if (use_fp4) {
+                    fp4 = fp4_moe_scratch_layout(
+                        fp4_scratch, count, slots, hidden_size,
+                        max_intermediate);
+                    status = launch_fp4_quantize_activations(
+                        hidden_bf16, KESTREL_DTYPE_BF16, fp4.hidden_codes,
+                        fp4.hidden_scales, fp4.hidden_globals, count,
+                        hidden_size, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                    status = launch_fp4_moe_gate_up_grouped(
+                        fp4.hidden_codes, fp4.hidden_scales,
+                        fp4.hidden_globals, pool, expert_slots, assignments,
+                        offsets, WeightDesc{}, 0, count, num_experts, top_k,
+                        slots, intermediate, shared_intermediate, hidden_size,
+                        max_intermediate, mid, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                } else {
+                    if (pool_nvfp4) {
+                        moe_cached_gate_up_grouped_mma_kernel<
+                            true, kMoeMmaPrefillChannelGroups,
+                            kMoeMmaPrefillTokenTiles>
+                            <<<gate_grid, 256, 0, stream>>>(
+                                hidden_bf16, pool, expert_slots, assignments,
+                                offsets, mid, num_experts, slots, intermediate,
+                                hidden_size, max_intermediate);
+                    } else {
+                        moe_cached_gate_up_grouped_mma_kernel<
+                            false, kMoeMmaPrefillChannelGroups,
+                            kMoeMmaPrefillTokenTiles>
+                            <<<gate_grid, 256, 0, stream>>>(
+                                hidden_bf16, pool, expert_slots, assignments,
+                                offsets, mid, num_experts, slots, intermediate,
+                                hidden_size, max_intermediate);
+                    }
                     status = check_kernel_launch();
                     if (status != KESTREL_OK) {
                         return status;
                     }
-                    const unsigned shared_down_blocks =
-                        down_row_blocks > 65535u
-                            ? 65535u
-                            : static_cast<unsigned>(down_row_blocks);
-                    moe_cached_down_grouped_kernel
-                        <<<shared_down_blocks, kMoeQuantGroupThreads, 0,
-                           stream>>>(
-                            pool, expert_slots, shared_down, has_shared,
-                            assignments, offsets + num_experts, mid, partial, 0,
-                            top_k, intermediate, shared_intermediate,
-                            hidden_size, max_intermediate);
+                }
+                if (has_shared != 0) {
+                    const dim3 shared_gate_grid(
+                        1u, static_cast<unsigned>(
+                                shared_intermediate / (16 * kGateCG)));
+                    if (fast_shared) {
+                        status = launch_gemm_quantized(
+                            shared_gate_up, hidden_bf16, out_bf16, nullptr,
+                            0, KESTREL_DTYPE_BF16, count,
+                            2 * shared_intermediate, hidden_size, 1.0f, 0.0f,
+                            stream);
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                        const size_t silu_total =
+                            static_cast<size_t>(count * shared_intermediate);
+                        unsigned silu_blocks = static_cast<unsigned>(
+                            (silu_total + 255u) / 256u);
+                        if (silu_blocks > 65535u) silu_blocks = 65535u;
+                        if (silu_blocks == 0u) silu_blocks = 1u;
+                        moe_shared_gate_up_silu_bf16_kernel
+                            <<<silu_blocks, 256, 0, stream>>>(
+                                out_bf16,
+                                reinterpret_cast<__nv_bfloat16*>(mid), count,
+                                shared_intermediate);
+                        status = check_kernel_launch();
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                    } else if (fused_mid_path) {
+                        /* NVFP4 shared rows were fused into the grouped FP4
+                         * gate_up kernel above. */
+                        if (!shared_nvfp4) {
+                            moe_cached_shared_gate_up_mid_kernel<
+                                false, kMoeMmaPrefillChannelGroups,
+                                kMoeMmaPrefillTokenTiles>
+                                <<<shared_gate_grid, 256, 0, stream>>>(
+                                    hidden_bf16, shared_gate_up, assignments,
+                                    offsets + num_experts, mid, slots,
+                                    shared_intermediate, hidden_size,
+                                    max_intermediate);
+                        }
+                    } else if (shared_nvfp4) {
+                        moe_cached_shared_gate_up_grouped_mma_kernel<
+                            true, kMoeMmaPrefillChannelGroups,
+                            kMoeMmaPrefillTokenTiles>
+                            <<<shared_gate_grid, 256, 0, stream>>>(
+                                hidden_bf16, shared_gate_up, assignments,
+                                offsets + num_experts, mid, slots,
+                                shared_intermediate, hidden_size,
+                                max_intermediate);
+                    } else {
+                        moe_cached_shared_gate_up_grouped_mma_kernel<
+                            false, kMoeMmaPrefillChannelGroups,
+                            kMoeMmaPrefillTokenTiles>
+                            <<<shared_gate_grid, 256, 0, stream>>>(
+                                hidden_bf16, shared_gate_up, assignments,
+                                offsets + num_experts, mid, slots,
+                                shared_intermediate, hidden_size,
+                                max_intermediate);
+                    }
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                }
+                if (fused_mid_path) {
+                    const uint64_t hidden_segments =
+                        moe_fused_hidden_segments(hidden_size);
+                    const uint64_t segment_hidden =
+                        hidden_size / hidden_segments;
+                    unsigned token_blocks = static_cast<unsigned>(
+                        count > 65535u ? 65535u : count);
+                    if (token_blocks == 0u) {
+                        token_blocks = 1u;
+                    }
+                    for (uint64_t seg = 0; seg < hidden_segments; ++seg) {
+                        const uint64_t n_begin = seg * segment_hidden;
+                        status = launch_fp4_moe_down_grouped_half_slice(
+                            fused_fp4.mid_codes, fused_fp4.mid_scales,
+                            fused_fp4.mid_globals, pool, expert_slots,
+                            assignments, offsets,
+                            fused_shared_fp4 ? shared_down : WeightDesc{},
+                            fused_shared_fp4 ? 1 : 0, count, num_experts,
+                            top_k, slots, intermediate, shared_intermediate,
+                            segment_hidden, max_intermediate,
+                            static_cast<void*>(partial), n_begin, stream);
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                        uint64_t reduce_threads =
+                            (segment_hidden + 7u) / 8u;
+                        reduce_threads =
+                            ((reduce_threads + 31u) / 32u) * 32u;
+                        if (reduce_threads < 32u) {
+                            reduce_threads = 32u;
+                        }
+                        if (reduce_threads > 256u) {
+                            reduce_threads = 256u;
+                        }
+                        moe_cached_reduce_half_kernel<T>
+                            <<<token_blocks,
+                               static_cast<unsigned>(reduce_threads), 0,
+                               stream>>>(
+                                reinterpret_cast<const __half*>(partial),
+                                idx_chunk, prob_chunk, expert_slots,
+                                shared_scale, has_shared,
+                                has_shared_gate_weight, num_experts,
+                                pool.max_slots, out_chunk, count, top_k,
+                                segment_hidden, hidden_size, n_begin);
+                        status = check_kernel_launch();
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                    }
+                } else if (use_fp4) {
+                    status = launch_fp4_quantize_activations(
+                        mid, KESTREL_DTYPE_F32, fp4.mid_codes,
+                        fp4.mid_scales, fp4.mid_globals, count * slots,
+                        max_intermediate, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                    status = launch_fp4_moe_down_grouped(
+                        fp4.mid_codes, fp4.mid_scales, fp4.mid_globals, pool,
+                        expert_slots, assignments, offsets, WeightDesc{}, 0,
+                        count, num_experts, top_k, slots, intermediate,
+                        shared_intermediate, hidden_size, max_intermediate,
+                        partial, stream);
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                } else {
+                    if (pool_nvfp4) {
+                        moe_cached_down_grouped_mma_kernel<
+                            true, kMoeMmaDownChannelGroups,
+                            kMoeMmaDownTokenTiles>
+                            <<<down_grid, 256, 0, stream>>>(
+                                pool, expert_slots, assignments, offsets, mid,
+                                partial, num_experts, slots, intermediate,
+                                hidden_size, max_intermediate);
+                    } else {
+                        moe_cached_down_grouped_mma_kernel<
+                            false, kMoeMmaDownChannelGroups,
+                            kMoeMmaDownTokenTiles>
+                            <<<down_grid, 256, 0, stream>>>(
+                                pool, expert_slots, assignments, offsets, mid,
+                                partial, num_experts, slots, intermediate,
+                                hidden_size, max_intermediate);
+                    }
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                }
+                if (has_shared != 0) {
+                    const dim3 shared_down_grid(
+                        1u, static_cast<unsigned>(
+                                hidden_size / (16 * kDownCG)));
+                    if (fast_shared) {
+                        status = launch_gemm_quantized(
+                            shared_down,
+                            reinterpret_cast<const __nv_bfloat16*>(mid),
+                            out_bf16, nullptr, 0, KESTREL_DTYPE_BF16, count,
+                            hidden_size, shared_intermediate, 1.0f, 0.0f,
+                            stream);
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                        const size_t quads =
+                            static_cast<size_t>((count * hidden_size) / 4);
+                        unsigned scatter_blocks = static_cast<unsigned>(
+                            (quads + 255u) / 256u);
+                        if (scatter_blocks > 65535u) scatter_blocks = 65535u;
+                        if (scatter_blocks == 0u) scatter_blocks = 1u;
+                        moe_shared_down_scatter_bf16_kernel
+                            <<<scatter_blocks, 256, 0, stream>>>(
+                                out_bf16, partial, count, slots, top_k,
+                                hidden_size);
+                        status = check_kernel_launch();
+                        if (status != KESTREL_OK) {
+                            return status;
+                        }
+                    } else if (fused_mid_path) {
+                        /* NVFP4 shared rows were fused into the grouped FP4
+                         * down kernel above. */
+                        if (!shared_nvfp4) {
+                            moe_cached_shared_down_mid_kernel<
+                                false, kMoeMmaDownChannelGroups>
+                                <<<shared_down_grid, 256, 0, stream>>>(
+                                    shared_down, assignments,
+                                    offsets + num_experts, mid, partial, slots,
+                                    shared_intermediate, hidden_size,
+                                    max_intermediate);
+                        }
+                    } else if (shared_nvfp4) {
+                        moe_cached_shared_down_grouped_mma_kernel<
+                            true, kMoeMmaDownChannelGroups>
+                            <<<shared_down_grid, 256, 0, stream>>>(
+                                shared_down, assignments, offsets + num_experts,
+                                mid, partial, slots, shared_intermediate,
+                                hidden_size, max_intermediate);
+                    } else {
+                        moe_cached_shared_down_grouped_mma_kernel<
+                            false, kMoeMmaDownChannelGroups>
+                            <<<shared_down_grid, 256, 0, stream>>>(
+                                shared_down, assignments, offsets + num_experts,
+                                mid, partial, slots, shared_intermediate,
+                                hidden_size, max_intermediate);
+                    }
                     status = check_kernel_launch();
                     if (status != KESTREL_OK) {
                         return status;
@@ -3038,39 +5322,191 @@ KestrelStatus launch_moe_cached_typed(
                 }
             }
         } else {
-            if (rows_per_token > 0) {
-                const unsigned gate_blocks =
-                    moe_warp_blocks(count * rows_per_token);
-                moe_cached_gate_up_kernel<T><<<gate_blocks, 128, 0, stream>>>(
-                    hidden_chunk, pool, idx_chunk, expert_slots,
-                    shared_gate_up, has_shared, mid, count, num_experts,
-                    top_k, intermediate, shared_intermediate, hidden_size,
-                    max_intermediate);
+            const bool pool_nvfp4 = pool.quant_kind == KESTREL_QUANT_NVFP4;
+            const bool pool_block =
+                pool.quant_kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_gate_ok =
+                has_shared == 0 ||
+                shared_gate_up.kind == KESTREL_QUANT_NVFP4 ||
+                shared_gate_up.kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_down_ok =
+                has_shared == 0 ||
+                shared_down.kind == KESTREL_QUANT_NVFP4 ||
+                shared_down.kind == KESTREL_QUANT_BLOCK_SCALED;
+            const bool shared_nvfp4 =
+                has_shared != 0 &&
+                shared_gate_up.kind == KESTREL_QUANT_NVFP4;
+            constexpr uint64_t kSmallCG =
+                static_cast<uint64_t>(kMoeMmaSmallChannelGroups);
+            const uint64_t channel_rows =
+                has_shared != 0 && shared_intermediate > intermediate
+                    ? shared_intermediate
+                    : intermediate;
+            const bool use_small_mma =
+                std::is_same_v<T, __nv_bfloat16> && nvfp4_mma_build() &&
+                count <= kMoeSmallBatchMaxTokens && top_k <= 8 &&
+                (pool_nvfp4 || pool_block) && shared_gate_ok &&
+                shared_down_ok && hidden_size % 64 == 0 &&
+                intermediate % 64 == 0 &&
+                intermediate % (16 * kSmallCG) == 0 &&
+                hidden_size % (16 * kSmallCG) == 0 &&
+                channel_rows % (16 * kSmallCG) == 0 &&
+                channel_rows / (16 * kSmallCG) <= 65535u &&
+                hidden_size / (16 * kSmallCG) <= 65535u &&
+                hidden_size % (16 * kMoeMmaSmallDownChannelGroups) == 0 &&
+                hidden_size / (16 * kMoeMmaSmallDownChannelGroups) <= 65535u &&
+                (has_shared == 0 ||
+                 (shared_gate_up.kind == shared_down.kind &&
+                  shared_intermediate % 64 == 0 &&
+                  shared_intermediate % (16 * kSmallCG) == 0));
+            if (use_small_mma) {
+                const auto* hidden_bf16 =
+                    reinterpret_cast<const __nv_bfloat16*>(hidden_chunk);
+                const unsigned routed_slots =
+                    static_cast<unsigned>(count * top_k);
+                const unsigned gate_x =
+                    routed_slots + (has_shared != 0 ? 1u : 0u);
+                const dim3 gate_grid(
+                    gate_x, static_cast<unsigned>(channel_rows / (16 * kSmallCG)));
+                if (pool_nvfp4 && shared_nvfp4) {
+                    moe_cached_small_gate_up_mma_kernel<
+                        true, true, kMoeMmaSmallChannelGroups>
+                        <<<gate_grid, 256, 0, stream>>>(
+                            hidden_bf16, pool, idx_chunk, expert_slots,
+                            shared_gate_up, shared_gate_weight, has_shared,
+                            has_shared_gate_weight, mid, shared_scale, count,
+                            top_k, num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else if (pool_nvfp4) {
+                    moe_cached_small_gate_up_mma_kernel<
+                        true, false, kMoeMmaSmallChannelGroups>
+                        <<<gate_grid, 256, 0, stream>>>(
+                            hidden_bf16, pool, idx_chunk, expert_slots,
+                            shared_gate_up, shared_gate_weight, has_shared,
+                            has_shared_gate_weight, mid, shared_scale, count,
+                            top_k, num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else if (shared_nvfp4) {
+                    moe_cached_small_gate_up_mma_kernel<
+                        false, true, kMoeMmaSmallChannelGroups>
+                        <<<gate_grid, 256, 0, stream>>>(
+                            hidden_bf16, pool, idx_chunk, expert_slots,
+                            shared_gate_up, shared_gate_weight, has_shared,
+                            has_shared_gate_weight, mid, shared_scale, count,
+                            top_k, num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else {
+                    moe_cached_small_gate_up_mma_kernel<
+                        false, false, kMoeMmaSmallChannelGroups>
+                        <<<gate_grid, 256, 0, stream>>>(
+                            hidden_bf16, pool, idx_chunk, expert_slots,
+                            shared_gate_up, shared_gate_weight, has_shared,
+                            has_shared_gate_weight, mid, shared_scale, count,
+                            top_k, num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                }
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+                const dim3 down_grid(
+                    gate_x,
+                    static_cast<unsigned>(hidden_size / (16 * kMoeMmaSmallDownChannelGroups)));
+                if (pool_nvfp4 && shared_nvfp4) {
+                    moe_cached_small_down_mma_kernel<
+                        true, true, kMoeMmaSmallDownChannelGroups>
+                        <<<down_grid, 256, 0, stream>>>(
+                            pool, idx_chunk, expert_slots, shared_down,
+                            has_shared, mid, partial, count, top_k,
+                            num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else if (pool_nvfp4) {
+                    moe_cached_small_down_mma_kernel<
+                        true, false, kMoeMmaSmallDownChannelGroups>
+                        <<<down_grid, 256, 0, stream>>>(
+                            pool, idx_chunk, expert_slots, shared_down,
+                            has_shared, mid, partial, count, top_k,
+                            num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else if (shared_nvfp4) {
+                    moe_cached_small_down_mma_kernel<
+                        false, true, kMoeMmaSmallDownChannelGroups>
+                        <<<down_grid, 256, 0, stream>>>(
+                            pool, idx_chunk, expert_slots, shared_down,
+                            has_shared, mid, partial, count, top_k,
+                            num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                } else {
+                    moe_cached_small_down_mma_kernel<
+                        false, false, kMoeMmaSmallDownChannelGroups>
+                        <<<down_grid, 256, 0, stream>>>(
+                            pool, idx_chunk, expert_slots, shared_down,
+                            has_shared, mid, partial, count, top_k,
+                            num_experts, slots, intermediate,
+                            shared_intermediate, hidden_size,
+                            max_intermediate);
+                }
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+            } else {
+                if (has_shared != 0 && has_shared_gate_weight != 0) {
+                    const unsigned scale_blocks = moe_warp_blocks(count);
+                    moe_cached_shared_gate_kernel<T>
+                        <<<scale_blocks, 128, 0, stream>>>(
+                            hidden_chunk, shared_gate_weight, shared_scale,
+                            count, hidden_size);
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                }
+                if (rows_per_token > 0) {
+                    const unsigned gate_blocks =
+                        moe_warp_blocks(count * rows_per_token);
+                    moe_cached_gate_up_kernel<T><<<gate_blocks, 128, 0, stream>>>(
+                        hidden_chunk, pool, idx_chunk, expert_slots,
+                        shared_gate_up, has_shared, mid, count, num_experts,
+                        top_k, intermediate, shared_intermediate, hidden_size,
+                        max_intermediate);
+                    status = check_kernel_launch();
+                    if (status != KESTREL_OK) {
+                        return status;
+                    }
+                }
+                const unsigned down_blocks =
+                    moe_warp_blocks(count * slots * ((hidden_size + 1) / 2));
+                moe_cached_down_kernel<<<down_blocks, 128, 0, stream>>>(
+                    pool, shared_down, has_shared, idx_chunk, expert_slots,
+                    mid, partial, count, num_experts, top_k, intermediate,
+                    shared_intermediate, hidden_size, max_intermediate);
                 status = check_kernel_launch();
                 if (status != KESTREL_OK) {
                     return status;
                 }
             }
-            const unsigned down_blocks =
-                moe_warp_blocks(count * slots * ((hidden_size + 1) / 2));
-            moe_cached_down_kernel<<<down_blocks, 128, 0, stream>>>(
-                pool, shared_down, has_shared, idx_chunk, expert_slots, mid,
-                partial, count, num_experts, top_k, intermediate,
-                shared_intermediate, hidden_size, max_intermediate);
+        }
+        if (fp4_fused_mid == 0) {
+            const unsigned reduce_blocks = grid_stride_blocks(
+                static_cast<size_t>(count * hidden_size));
+            moe_cached_reduce_kernel<T><<<reduce_blocks, 256, 0, stream>>>(
+                partial, idx_chunk, prob_chunk, expert_slots, shared_scale,
+                has_shared, has_shared_gate_weight, num_experts, pool.max_slots,
+                out_chunk, count, top_k, hidden_size,
+                missing_mask == nullptr ? nullptr
+                                        : missing_mask + base * top_k);
             status = check_kernel_launch();
             if (status != KESTREL_OK) {
                 return status;
             }
-        }
-        const unsigned reduce_blocks = grid_stride_blocks(
-            static_cast<size_t>(count * hidden_size));
-        moe_cached_reduce_kernel<T><<<reduce_blocks, 256, 0, stream>>>(
-            partial, idx_chunk, prob_chunk, expert_slots, shared_scale,
-            has_shared, has_shared_gate_weight, num_experts, pool.max_slots,
-            out_chunk, count, top_k, hidden_size);
-        status = check_kernel_launch();
-        if (status != KESTREL_OK) {
-            return status;
         }
     }
     return KESTREL_OK;
@@ -3677,6 +6113,107 @@ KestrelStatus launch_moe_forward_quant(
     return check_kernel_launch();
 }
 
+namespace {
+/* Small-expert-count decode select: the register-resident variant avoids the
+ * global probabilities read/modify/write and matches the warp reference
+ * ordering/tie-break and FP32 rounding exactly. */
+constexpr bool moe_route_pdl_available() {
+#if defined(__CUDA_ARCH_LIST__) && defined(CUDART_VERSION) && \
+    (CUDART_VERSION >= 12000)
+    for (int arch : {__CUDA_ARCH_LIST__}) {
+        if (arch < 900) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+KestrelStatus launch_moe_route_small_opt(const void* hidden,
+                                         WeightDesc router,
+                                         uint32_t* selected_idx,
+                                         float* selected_prob,
+                                         float* probs,
+                                         uint64_t tokens,
+                                         uint64_t num_experts,
+                                         uint64_t top_k,
+                                         uint64_t hidden_size,
+                                         int norm_topk,
+                                         unsigned select_blocks,
+                                         cudaStream_t stream) {
+    const bool epw4 = tokens > 4;
+    const uint64_t total_warps =
+        tokens * (num_experts / (epw4 ? 4u : 2u));
+    const unsigned route_blocks =
+        static_cast<unsigned>((total_warps + 3u) / 4u);
+    if (epw4) {
+        moe_route_quant_logits_epw_kernel<4>
+            <<<route_blocks, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(hidden), router, probs,
+                tokens, num_experts, hidden_size);
+    } else {
+        moe_route_quant_logits_epw_kernel<2>
+            <<<route_blocks, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(hidden), router, probs,
+                tokens, num_experts, hidden_size);
+    }
+    KestrelStatus status = check_kernel_launch();
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    bool use_pdl = false;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (moe_route_pdl_available()) {
+        use_pdl = true;
+    }
+#endif
+    if (use_pdl) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+        cudaLaunchConfig_t config{};
+        config.gridDim = dim3(select_blocks);
+        config.blockDim = dim3(128);
+        config.dynamicSmemBytes = 0;
+        config.stream = stream;
+        cudaLaunchAttribute attribute{};
+        attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attribute.val.programmaticStreamSerializationAllowed = 1;
+        config.attrs = &attribute;
+        config.numAttrs = 1;
+        cudaError_t error = cudaLaunchKernelEx(
+            &config, moe_route_select_opt_kernel<true>, probs, selected_idx,
+            selected_prob, tokens, num_experts, top_k, norm_topk);
+        return cuda_to_status(error);
+#endif
+    }
+    moe_route_select_opt_kernel<false><<<select_blocks, 128, 0, stream>>>(
+        probs, selected_idx, selected_prob, tokens, num_experts, top_k,
+        norm_topk);
+    return check_kernel_launch();
+}
+
+void launch_moe_route_select(float* probs,
+                             uint32_t* selected_idx,
+                             float* selected_prob,
+                             uint64_t tokens,
+                             uint64_t num_experts,
+                             uint64_t top_k,
+                             int norm_topk,
+                             unsigned select_blocks,
+                             cudaStream_t stream) {
+    if (num_experts <= 256 && top_k <= 16) {
+        moe_route_select_register_kernel<<<select_blocks, 128, 0, stream>>>(
+            probs, selected_idx, selected_prob, tokens, num_experts, top_k,
+            norm_topk);
+        return;
+    }
+    moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
+        probs, selected_idx, selected_prob, tokens, num_experts, top_k,
+        norm_topk);
+}
+}  // namespace
+
 KestrelStatus launch_moe_route(const void* hidden,
                               WeightDesc router_weight,
                               uint32_t* selected_idx,
@@ -3702,6 +6239,17 @@ KestrelStatus launch_moe_route(const void* hidden,
         return KESTREL_ERR_INTERNAL;
     }
     const bool dense = router_weight.kind == KESTREL_QUANT_NONE;
+    const bool fast_w4_route =
+        dtype == KESTREL_DTYPE_BF16 && !dense &&
+        router_weight.kind == KESTREL_QUANT_BLOCK_SCALED &&
+        tokens >= 64 && num_experts >= 32 && num_experts <= 256 &&
+        top_k <= 16 && (hidden_size % 32) == 0 && nvfp4_mma_build();
+    const bool small_w4_route =
+        dtype == KESTREL_DTYPE_BF16 && !dense &&
+        router_weight.kind == KESTREL_QUANT_BLOCK_SCALED &&
+        tokens >= 1 && tokens <= 16 && (num_experts % 4) == 0 &&
+        num_experts >= 4 && num_experts <= 256 && top_k <= 16 &&
+        (hidden_size % 32) == 0 && hidden_size >= 32;
     const unsigned route_blocks = moe_warp_blocks(tokens * num_experts);
     const unsigned quant_route_blocks = route_blocks;
     const unsigned select_blocks = moe_warp_blocks(tokens);
@@ -3718,9 +6266,9 @@ KestrelStatus launch_moe_route(const void* hidden,
                 if (status != KESTREL_OK) {
                     return status;
                 }
-                moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
-                    probs, selected_idx, selected_prob, tokens, num_experts,
-                    top_k, norm_topk);
+                launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
                 return check_kernel_launch();
             }
             moe_route_quant_logits_kernel<float>
@@ -3731,9 +6279,9 @@ KestrelStatus launch_moe_route(const void* hidden,
             if (status != KESTREL_OK) {
                 return status;
             }
-            moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
-                probs, selected_idx, selected_prob, tokens, num_experts, top_k,
-                norm_topk);
+            launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
             return check_kernel_launch();
         case KESTREL_DTYPE_F16:
             if (dense) {
@@ -3746,9 +6294,9 @@ KestrelStatus launch_moe_route(const void* hidden,
                 if (status != KESTREL_OK) {
                     return status;
                 }
-                moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
-                    probs, selected_idx, selected_prob, tokens, num_experts,
-                    top_k, norm_topk);
+                launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
                 return check_kernel_launch();
             }
             moe_route_quant_logits_kernel<__half>
@@ -3759,9 +6307,9 @@ KestrelStatus launch_moe_route(const void* hidden,
             if (status != KESTREL_OK) {
                 return status;
             }
-            moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
-                probs, selected_idx, selected_prob, tokens, num_experts, top_k,
-                norm_topk);
+            launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
             return check_kernel_launch();
         case KESTREL_DTYPE_BF16:
             if (dense) {
@@ -3774,10 +6322,33 @@ KestrelStatus launch_moe_route(const void* hidden,
                 if (status != KESTREL_OK) {
                     return status;
                 }
-                moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
+                launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
+                return check_kernel_launch();
+            }
+            if (fast_w4_route) {
+                const dim3 route_grid(
+                    static_cast<unsigned>((num_experts + 127u) / 128u),
+                    static_cast<unsigned>((tokens + 63u) / 64u));
+                moe_route_w4_mma_logits_kernel<<<route_grid, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(hidden), router_weight,
+                    probs, tokens, num_experts, hidden_size);
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+                moe_route_select_register_kernel<<<select_blocks, 128, 0,
+                                                   stream>>>(
                     probs, selected_idx, selected_prob, tokens, num_experts,
                     top_k, norm_topk);
                 return check_kernel_launch();
+            }
+            if (small_w4_route) {
+                return launch_moe_route_small_opt(
+                    hidden, router_weight, selected_idx, selected_prob, probs,
+                    tokens, num_experts, top_k, hidden_size, norm_topk,
+                    select_blocks, stream);
             }
             moe_route_quant_logits_kernel<__nv_bfloat16>
                 <<<quant_route_blocks, 128, 0, stream>>>(
@@ -3787,9 +6358,9 @@ KestrelStatus launch_moe_route(const void* hidden,
             if (status != KESTREL_OK) {
                 return status;
             }
-            moe_route_quant_select_kernel<<<select_blocks, 128, 0, stream>>>(
-                probs, selected_idx, selected_prob, tokens, num_experts, top_k,
-                norm_topk);
+            launch_moe_route_select(probs, selected_idx, selected_prob, tokens,
+                                    num_experts, top_k, norm_topk,
+                                    select_blocks, stream);
             return check_kernel_launch();
         default:
             return KESTREL_ERR_UNSUPPORTED;
@@ -3820,6 +6391,9 @@ KestrelStatus launch_moe_forward_cached(
     float* mid,
     float* acc,
     uint32_t* group_meta,
+    void* fp4_scratch,
+    int fp4_fused_mid,
+    uint8_t* missing_mask,
     cudaStream_t stream) {
     if (tokens == 0) {
         return KESTREL_OK;
@@ -3847,14 +6421,25 @@ KestrelStatus launch_moe_forward_cached(
         }
     }
     const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
-    const uint64_t partial_cells = chunk_tokens * slots * hidden_size;
+    uint64_t partial_cells = chunk_tokens * slots * hidden_size;
+    if (fp4_fused_mid != 0) {
+        const uint64_t hidden_segments =
+            moe_fused_hidden_segments(hidden_size);
+        partial_cells =
+            chunk_tokens * slots * (hidden_size / hidden_segments);
+    }
     const bool has_shared_scale =
         has_shared != 0 && has_shared_gate_weight != 0;
     float* partial = acc;
-    float* shared_scale =
-        (group_meta != nullptr && !has_shared_scale)
-            ? nullptr
-            : acc + partial_cells;
+    float* shared_scale = nullptr;
+    if (!(group_meta != nullptr && !has_shared_scale)) {
+        if (fp4_fused_mid != 0) {
+            shared_scale = reinterpret_cast<float*>(
+                reinterpret_cast<uint16_t*>(acc) + partial_cells);
+        } else {
+            shared_scale = acc + partial_cells;
+        }
+    }
     switch (dtype) {
         case KESTREL_DTYPE_F32:
             return launch_moe_cached_typed<float>(
@@ -3864,7 +6449,7 @@ KestrelStatus launch_moe_forward_cached(
                 has_shared_gate_weight, tokens, num_experts, top_k,
                 intermediate, shared_intermediate, hidden_size,
                 max_intermediate, chunk_tokens, mid, partial, shared_scale,
-                group_meta, stream);
+                group_meta, fp4_scratch, fp4_fused_mid, missing_mask, stream);
         case KESTREL_DTYPE_F16:
             return launch_moe_cached_typed<__half>(
                 static_cast<const __half*>(hidden),
@@ -3873,7 +6458,8 @@ KestrelStatus launch_moe_forward_cached(
                 shared_gate_weight, has_shared, has_shared_gate_weight,
                 tokens, num_experts, top_k, intermediate,
                 shared_intermediate, hidden_size, max_intermediate,
-                chunk_tokens, mid, partial, shared_scale, group_meta, stream);
+                chunk_tokens, mid, partial, shared_scale, group_meta,
+                fp4_scratch, fp4_fused_mid, missing_mask, stream);
         case KESTREL_DTYPE_BF16:
             return launch_moe_cached_typed<__nv_bfloat16>(
                 static_cast<const __nv_bfloat16*>(hidden),
@@ -3883,10 +6469,353 @@ KestrelStatus launch_moe_forward_cached(
                 has_shared_gate_weight, tokens, num_experts, top_k,
                 intermediate, shared_intermediate, hidden_size,
                 max_intermediate, chunk_tokens, mid, partial, shared_scale,
-                group_meta, stream);
+                group_meta, fp4_scratch, fp4_fused_mid, missing_mask, stream);
         default:
             return KESTREL_ERR_UNSUPPORTED;
     }
+}
+
+/* Tail kernels for a cached decode forward: recompute only routed assignments
+ * that were missing at the time of the first forward (missing_mask[flat] != 0)
+ * using the updated expert_slots table, writing their mid/partial rows so the
+ * existing combine can be re-run over the unchanged resident partials. */
+template <bool kRoutedNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 3) void moe_cached_missing_gate_up_mma_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ selected_idx,
+    const uint32_t* __restrict__ expert_slots,
+    const uint8_t* __restrict__ missing_mask,
+    float* __restrict__ mid,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t total = tokens * top_k;
+    if (total == 0 || slots == 0) {
+        return;
+    }
+    constexpr uint64_t kTileRows = 16 * kChannelGroups;
+    const uint64_t channel_tiles =
+        (intermediate + kTileRows - 1) / kTileRows;
+    const uint64_t total_tiles = total * channel_tiles;
+    __shared__ uint32_t local_key;
+    __shared__ uint32_t tile_keys[kMoeMmaSmallTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaSmallTokenTiles * 8];
+    __shared__ float scratch_g[8 * 4 * 32];
+    __shared__ float scratch_u[8 * 4 * 32];
+    for (uint64_t logical = blockIdx.x; logical < total_tiles;
+         logical += gridDim.x) {
+        const uint64_t flat = logical / channel_tiles;
+        if (missing_mask[flat] == 0) {
+            continue;
+        }
+        const uint64_t channel_base =
+            (logical - flat * channel_tiles) * kTileRows;
+        if (channel_base + kTileRows > intermediate) {
+            continue;
+        }
+        const uint32_t expert = selected_idx[flat];
+        if (expert >= num_experts) {
+            continue;
+        }
+        const uint32_t slot = expert_slots[expert];
+        if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+            continue;
+        }
+        const WeightDesc weight = make_pool_weight_desc(pool, slot, true);
+        const uint64_t token = flat / top_k;
+        const uint64_t rank = flat - token * top_k;
+        if (threadIdx.x == 0) {
+            local_key = static_cast<uint32_t>(token * slots + rank);
+        }
+        __syncthreads();
+        moe_gate_up_mma_compute<kRoutedNvfp4, kChannelGroups,
+                                kMoeMmaSmallTokenTiles, true>(
+            hidden, weight, intermediate, hidden_size, channel_base,
+            &local_key, 1, slots, mid, max_intermediate, tile_keys,
+            tile_tokens, scratch_g, scratch_u);
+    }
+}
+
+template <bool kRoutedNvfp4, int kChannelGroups>
+__global__ __launch_bounds__(256, 3) void moe_cached_missing_down_mma_kernel(
+    ExpertPoolKernelDesc pool,
+    const uint32_t* __restrict__ selected_idx,
+    const uint32_t* __restrict__ expert_slots,
+    const uint8_t* __restrict__ missing_mask,
+    const float* __restrict__ mid,
+    float* __restrict__ partial,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t num_experts,
+    uint64_t slots,
+    uint64_t intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate) {
+    const uint64_t total = tokens * top_k;
+    if (total == 0 || slots == 0 || intermediate % 64 != 0) {
+        return;
+    }
+    constexpr uint64_t kTileRows = 16 * kChannelGroups;
+    const uint64_t hidden_tiles =
+        (hidden_size + kTileRows - 1) / kTileRows;
+    const uint64_t total_tiles = total * hidden_tiles;
+    __shared__ uint32_t local_key;
+    __shared__ uint32_t tile_keys[kMoeMmaSmallTokenTiles * 8];
+    __shared__ uint32_t tile_tokens[kMoeMmaSmallTokenTiles * 8];
+    __shared__ float scratch[8 * 4 * 32];
+    for (uint64_t logical = blockIdx.x; logical < total_tiles;
+         logical += gridDim.x) {
+        const uint64_t flat = logical / hidden_tiles;
+        if (missing_mask[flat] == 0) {
+            continue;
+        }
+        const uint64_t hidden_channel_base =
+            (logical - flat * hidden_tiles) * kTileRows;
+        if (hidden_channel_base + kTileRows > hidden_size) {
+            continue;
+        }
+        const uint32_t expert = selected_idx[flat];
+        if (expert >= num_experts) {
+            continue;
+        }
+        const uint32_t slot = expert_slots[expert];
+        if (slot == 0xFFFFFFFFu || slot >= pool.max_slots) {
+            continue;
+        }
+        const WeightDesc weight = make_pool_weight_desc(pool, slot, false);
+        const uint64_t token = flat / top_k;
+        const uint64_t rank = flat - token * top_k;
+        if (threadIdx.x == 0) {
+            local_key = static_cast<uint32_t>(token * slots + rank);
+        }
+        __syncthreads();
+        moe_down_mma_compute<kRoutedNvfp4, kChannelGroups,
+                             kMoeMmaSmallTokenTiles, true>(
+            weight, hidden_size, intermediate, hidden_channel_base,
+            &local_key, 1, slots, mid, max_intermediate, partial,
+            hidden_size, tile_keys, tile_tokens, scratch);
+    }
+}
+
+/* Resume-specific combine: tokens whose first-forward assignments were all
+ * resident already hold their final output, so only tokens with at least one
+ * missing assignment need their partials combined again. */
+template <typename T>
+__global__ void moe_cached_resume_reduce_kernel(
+    const float* __restrict__ partial,
+    const uint32_t* __restrict__ selected_idx,
+    const float* __restrict__ selected_prob,
+    const uint32_t* __restrict__ expert_slots,
+    const float* __restrict__ shared_scale,
+    int has_shared,
+    int has_shared_gate_weight,
+    uint64_t num_experts,
+    uint32_t max_slots,
+    T* __restrict__ out,
+    uint64_t tokens,
+    uint64_t top_k,
+    uint64_t hidden_size,
+    const uint8_t* __restrict__ missing_mask) {
+    const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
+    __shared__ uint8_t token_has_missing[kMoeQuantParallelMaxTokens];
+    for (uint64_t token = threadIdx.x; token < tokens;
+         token += blockDim.x) {
+        uint8_t has_missing = 0;
+        for (uint64_t sel = 0; sel < top_k; ++sel) {
+            has_missing = static_cast<uint8_t>(
+                has_missing | missing_mask[token * top_k + sel]);
+        }
+        token_has_missing[token] = has_missing;
+    }
+    __syncthreads();
+    const size_t total = static_cast<size_t>(tokens * hidden_size);
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index =
+             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += stride) {
+        const uint64_t token = static_cast<uint64_t>(index) / hidden_size;
+        if (token_has_missing[token] == 0) {
+            continue;
+        }
+        const uint64_t d = static_cast<uint64_t>(index) % hidden_size;
+        float acc = 0.0f;
+        for (uint64_t sel = 0; sel < top_k; ++sel) {
+            uint32_t pool_slot = 0;
+            if (!cached_routed_slot(selected_idx, expert_slots, token, sel,
+                                    top_k, num_experts, max_slots,
+                                    &pool_slot)) {
+                continue;
+            }
+            acc += selected_prob[token * top_k + sel] *
+                   partial[(token * slots + sel) * hidden_size + d];
+        }
+        if (has_shared != 0) {
+            float factor = 1.0f;
+            if (has_shared_gate_weight != 0) {
+                factor = shared_scale[token];
+            }
+            acc += partial[(token * slots + top_k) * hidden_size + d] *
+                   factor;
+        }
+        store_float(out + index, acc);
+    }
+}
+
+KestrelStatus launch_moe_forward_resume(
+    const void* hidden,
+    void* out,
+    const uint32_t* selected_idx,
+    const float* selected_prob,
+    const uint32_t* expert_slots,
+    ExpertPoolKernelDesc pool,
+    WeightDesc shared_gate_up,
+    WeightDesc shared_down,
+    WeightDesc shared_gate_weight,
+    int has_shared,
+    int has_shared_gate_weight,
+    uint32_t dtype,
+    uint64_t tokens,
+    uint64_t num_experts,
+    uint64_t top_k,
+    uint64_t intermediate,
+    uint64_t shared_intermediate,
+    uint64_t hidden_size,
+    uint64_t max_intermediate,
+    float* mid,
+    float* acc,
+    const uint8_t* missing_mask,
+    cudaStream_t stream) {
+    if (tokens == 0) {
+        return KESTREL_OK;
+    }
+    if (hidden == nullptr || out == nullptr || selected_idx == nullptr ||
+        selected_prob == nullptr || expert_slots == nullptr ||
+        mid == nullptr || acc == nullptr || missing_mask == nullptr) {
+        return KESTREL_ERR_INTERNAL;
+    }
+    KestrelStatus status = validate_moe_pool_desc(pool);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    if (has_shared != 0) {
+        status = validate_moe_weight_desc(shared_gate_up, hidden_size);
+        if (status != KESTREL_OK) return status;
+        status = validate_moe_weight_desc(shared_down, shared_intermediate);
+        if (status != KESTREL_OK) return status;
+        if (has_shared_gate_weight != 0) {
+            status = validate_moe_weight_desc(shared_gate_weight, hidden_size);
+            if (status != KESTREL_OK) return status;
+        }
+    }
+    const bool pool_nvfp4 = pool.quant_kind == KESTREL_QUANT_NVFP4;
+    const bool pool_block = pool.quant_kind == KESTREL_QUANT_BLOCK_SCALED;
+    const bool shared_gate_ok =
+        has_shared == 0 ||
+        shared_gate_up.kind == KESTREL_QUANT_NVFP4 ||
+        shared_gate_up.kind == KESTREL_QUANT_BLOCK_SCALED;
+    const bool shared_down_ok =
+        has_shared == 0 ||
+        shared_down.kind == KESTREL_QUANT_NVFP4 ||
+        shared_down.kind == KESTREL_QUANT_BLOCK_SCALED;
+    constexpr uint64_t kSmallCG =
+        static_cast<uint64_t>(kMoeMmaSmallChannelGroups);
+    const uint64_t channel_rows =
+        has_shared != 0 && shared_intermediate > intermediate
+            ? shared_intermediate
+            : intermediate;
+    const bool use_small_mma =
+        dtype == KESTREL_DTYPE_BF16 && nvfp4_mma_build() &&
+        tokens <= kMoeSmallBatchMaxTokens && top_k <= 8 &&
+        (pool_nvfp4 || pool_block) && shared_gate_ok && shared_down_ok &&
+        hidden_size % 64 == 0 && intermediate % 64 == 0 &&
+        intermediate % (16 * kSmallCG) == 0 &&
+        hidden_size % (16 * kSmallCG) == 0 &&
+        channel_rows % (16 * kSmallCG) == 0 &&
+        channel_rows / (16 * kSmallCG) <= 65535u &&
+        hidden_size / (16 * kSmallCG) <= 65535u &&
+        hidden_size % (16 * kMoeMmaSmallDownChannelGroups) == 0 &&
+        hidden_size / (16 * kMoeMmaSmallDownChannelGroups) <= 65535u &&
+        (has_shared == 0 ||
+         (shared_gate_up.kind == shared_down.kind &&
+          shared_intermediate % 64 == 0 &&
+          shared_intermediate % (16 * kSmallCG) == 0));
+    if (!use_small_mma) {
+        return KESTREL_ERR_UNSUPPORTED;
+    }
+    const uint64_t slots = top_k + (has_shared != 0 ? 1 : 0);
+    const uint64_t partial_cells = tokens * slots * hidden_size;
+    float* partial = acc;
+    float* shared_scale = acc + partial_cells;
+    const auto* hidden_bf16 =
+        reinterpret_cast<const __nv_bfloat16*>(hidden);
+    auto* out_bf16 = reinterpret_cast<__nv_bfloat16*>(out);
+    const uint64_t routed_slots = tokens * top_k;
+    const auto resume_blocks = [](uint64_t logical_tiles) -> unsigned {
+        uint64_t limit = current_device_sm_count();
+        if (limit == 0) {
+            limit = 16;
+        }
+        limit *= 8;
+        const uint64_t blocks = logical_tiles < limit ? logical_tiles : limit;
+        return static_cast<unsigned>(blocks == 0 ? 1 : blocks);
+    };
+    const uint64_t gate_tiles =
+        routed_slots * ((channel_rows + 16 * kSmallCG - 1) /
+                        (16 * kSmallCG));
+    const uint64_t down_tiles =
+        routed_slots * ((hidden_size + 16 * kMoeMmaSmallDownChannelGroups - 1) /
+                        (16 * kMoeMmaSmallDownChannelGroups));
+    const unsigned gate_blocks = resume_blocks(gate_tiles);
+    const unsigned down_blocks = resume_blocks(down_tiles);
+    if (pool_nvfp4) {
+        moe_cached_missing_gate_up_mma_kernel<true, kMoeMmaSmallChannelGroups>
+            <<<gate_blocks, 256, 0, stream>>>(
+                hidden_bf16, pool, selected_idx, expert_slots, missing_mask,
+                mid, tokens, top_k, num_experts, slots, intermediate,
+                hidden_size, max_intermediate);
+        status = check_kernel_launch();
+        if (status != KESTREL_OK) return status;
+        moe_cached_missing_down_mma_kernel<true,
+                                          kMoeMmaSmallDownChannelGroups>
+            <<<down_blocks, 256, 0, stream>>>(
+                pool, selected_idx, expert_slots, missing_mask, mid, partial,
+                tokens, top_k, num_experts, slots, intermediate, hidden_size,
+                max_intermediate);
+    } else {
+        moe_cached_missing_gate_up_mma_kernel<false,
+                                              kMoeMmaSmallChannelGroups>
+            <<<gate_blocks, 256, 0, stream>>>(
+                hidden_bf16, pool, selected_idx, expert_slots, missing_mask,
+                mid, tokens, top_k, num_experts, slots, intermediate,
+                hidden_size, max_intermediate);
+        status = check_kernel_launch();
+        if (status != KESTREL_OK) return status;
+        moe_cached_missing_down_mma_kernel<false,
+                                          kMoeMmaSmallDownChannelGroups>
+            <<<down_blocks, 256, 0, stream>>>(
+                pool, selected_idx, expert_slots, missing_mask, mid, partial,
+                tokens, top_k, num_experts, slots, intermediate, hidden_size,
+                max_intermediate);
+    }
+    status = check_kernel_launch();
+    if (status != KESTREL_OK) return status;
+    const unsigned reduce_blocks =
+        grid_stride_blocks(static_cast<size_t>(tokens * hidden_size));
+    moe_cached_resume_reduce_kernel<__nv_bfloat16>
+        <<<reduce_blocks, 256, 0, stream>>>(
+            partial, selected_idx, selected_prob, expert_slots, shared_scale,
+            has_shared, has_shared_gate_weight, num_experts, pool.max_slots,
+            out_bf16, tokens, top_k, hidden_size, missing_mask);
+    return check_kernel_launch();
+}
+
+bool moe_fused_fp4_available() {
+    return nvfp4_mma_build() && fp4_mma_available();
 }
 
 }  // namespace kestrel_nvidia

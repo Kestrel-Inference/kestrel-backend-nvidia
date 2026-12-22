@@ -316,7 +316,23 @@ typedef uint32_t KestrelDType;
 #define KESTREL_FEATURE_PINNED_HOST (1ULL << 9)
 
 #define KESTREL_ROPE_FLAG_INTERLEAVED (1u << 0)
+/* Optional input prevalidation flags (bit 1): the caller asserts the
+ * device-data invariants documented on each op, letting backends skip the
+ * device-to-host metadata readback and host validation. Backends that do not
+ * implement the bit reject it; callers retry with the bit cleared. */
+#define KESTREL_ROPE_FLAG_INPUTS_PREVALIDATED (1u << 1)
+#define KESTREL_ROPE_FLAG_SUPPORTED_MASK \
+    (KESTREL_ROPE_FLAG_INTERLEAVED | KESTREL_ROPE_FLAG_INPUTS_PREVALIDATED)
+#define KESTREL_KV_WRITE_FLAG_INPUTS_PREVALIDATED (1u << 1)
+#define KESTREL_KV_WRITE_FLAG_SUPPORTED_MASK \
+    (KESTREL_KV_WRITE_FLAG_INPUTS_PREVALIDATED)
+#define KESTREL_EMBEDDING_FLAG_INPUTS_PREVALIDATED (1u << 1)
+#define KESTREL_EMBEDDING_FLAG_SUPPORTED_MASK \
+    (KESTREL_EMBEDDING_FLAG_INPUTS_PREVALIDATED)
 #define KESTREL_ATTENTION_FLAG_CAUSAL (1u << 0)
+#define KESTREL_ATTENTION_FLAG_INPUTS_PREVALIDATED (1u << 1)
+#define KESTREL_ATTENTION_FLAG_SUPPORTED_MASK \
+    (KESTREL_ATTENTION_FLAG_CAUSAL | KESTREL_ATTENTION_FLAG_INPUTS_PREVALIDATED)
 #define KESTREL_MOE_FLAG_NORM_TOPK_PROB (1u << 0)
 #define KESTREL_TENSOR_FLAG_NONE 0u
 
@@ -437,7 +453,10 @@ typedef struct KestrelExtensionInfo {
 } KestrelExtensionInfo;
 
 /* token_ids: device UINT32 [num_tokens]; out: [num_tokens, hidden]; weight
- * logical shape [vocab, hidden]. */
+ * logical shape [vocab, hidden]. flags accepts only
+ * KESTREL_EMBEDDING_FLAG_INPUTS_PREVALIDATED (bit 1); other bits (including
+ * bit 0) are rejected. With bit 1 the caller asserts every token_ids entry is
+ * < weight.rows; the backend skips the device-to-host token readback. */
 typedef struct KestrelEmbeddingArgs {
     uint32_t struct_size;
     uint32_t flags;
@@ -480,8 +499,11 @@ typedef struct KestrelSiluMulArgs {
  * positions: device UINT32 [num_tokens]. cos_sin_cache: device F32
  * [max_position, rotary_dim] with columns [0, rotary_dim/2) = cos and
  * [rotary_dim/2, rotary_dim) = sin. Only the first rotary_dim values of each
- * head rotate. flags bit 0 (KESTREL_ROPE_FLAG_INTERLEAVED) selects pairs
- * (2i, 2i+1); default is NeoX split-half (i, i + rotary_dim/2). */
+ * head rotate. flags accepts bit 0 (KESTREL_ROPE_FLAG_INTERLEAVED: pairs
+ * (2i, 2i+1); default is NeoX split-half (i, i + rotary_dim/2)) and bit 1
+ * (KESTREL_ROPE_FLAG_INPUTS_PREVALIDATED); other bits are rejected. With bit 1
+ * the caller asserts every positions entry is < max_position; the backend
+ * skips the device-to-host positions readback/validation. */
 typedef struct KestrelRopeArgs {
     uint32_t struct_size;
     uint32_t flags;
@@ -495,7 +517,11 @@ typedef struct KestrelRopeArgs {
 
 /* k_cache/v_cache: [num_blocks, block_size, num_kv_heads, head_dim];
  * k/v: [num_tokens, num_kv_heads, head_dim]; slot_mapping: device INT32
- * [num_tokens], slot = block_idx * block_size + offset; negative slot skips. */
+ * [num_tokens], slot = block_idx * block_size + offset; negative slot skips.
+ * flags accepts only KESTREL_KV_WRITE_FLAG_INPUTS_PREVALIDATED (bit 1); other
+ * bits (including bit 0) are rejected. With bit 1 the caller asserts every
+ * non-negative slot_mapping entry is < num_blocks * block_size; the backend
+ * skips the device-to-host slot_mapping readback/validation. */
 typedef struct KestrelKvWriteArgs {
     uint32_t struct_size;
     uint32_t flags;
@@ -506,7 +532,13 @@ typedef struct KestrelKvWriteArgs {
     KestrelTensorView slot_mapping;
 } KestrelKvWriteArgs;
 
-/* flags bit 0 (KESTREL_ATTENTION_FLAG_CAUSAL) enables causal masking.
+/* flags accepts bit 0 (KESTREL_ATTENTION_FLAG_CAUSAL: enables causal masking)
+ * and bit 1 (KESTREL_ATTENTION_FLAG_INPUTS_PREVALIDATED); other bits are
+ * rejected. With bit 1 the caller asserts: for every sequence, query_len <=
+ * seq_len <= block_table.shape[1] * block_size, query_lens sum to num_tokens
+ * (prefill), decode has seq_len > 0 and num_tokens == num_seqs, and every
+ * block_table entry used by seq_len is in [0, k_cache.shape[0]); the backend
+ * skips the device-to-host metadata readback/validation.
  * q/out: [num_tokens, num_q_heads, head_dim], out non-overlapping with q.
  * k_cache/v_cache: [num_blocks, block_size, num_kv_heads, head_dim].
  * block_table: device INT32 [num_seqs, max_blocks_per_seq].

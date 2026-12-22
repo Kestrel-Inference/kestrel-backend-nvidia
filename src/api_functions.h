@@ -10,6 +10,12 @@
 
 namespace kestrel_nvidia {
 
+/* Backend-private pinned staging pool shared by async H2D upload paths. */
+bool pinned_stage_acquire(size_t bytes, void** out_host, void** out_token);
+KestrelStatus pinned_stage_commit(void* token, cudaStream_t stream);
+void pinned_stage_abort(void* token);
+void pinned_stage_release_all();
+
 KestrelStatus api_plugin_release(KestrelPlugin* plugin);
 KestrelStatus api_plugin_device_count(KestrelPlugin* plugin, uint32_t* out_count);
 KestrelStatus api_plugin_device_caps(KestrelPlugin* plugin,
@@ -104,6 +110,9 @@ KestrelStatus api_query_extension(KestrelPlugin* plugin,
 KestrelStatus api_gdn_core(KestrelContext* context,
                           KestrelStream* stream,
                           const KestrelGdnCoreArgs* args);
+KestrelStatus api_gdn_core_state_out(KestrelContext* context,
+                                    KestrelStream* stream,
+                                    const KestrelGdnCoreStateOutArgs* args);
 KestrelStatus api_hyper_connection_pre(KestrelContext* context,
                                       KestrelStream* stream,
                                       const KestrelHyperConnectionPreArgs* args);
@@ -194,6 +203,10 @@ KestrelStatus api_moe_route(KestrelContext* context,
                            KestrelStream* stream,
                            const KestrelMoeRouteArgs* args);
 KestrelStatus api_moe_forward_cached(
+    KestrelContext* context,
+    KestrelStream* stream,
+    const KestrelMoeForwardCachedArgs* args);
+KestrelStatus api_moe_forward_cached_resume(
     KestrelContext* context,
     KestrelStream* stream,
     const KestrelMoeForwardCachedArgs* args);

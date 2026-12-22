@@ -170,6 +170,13 @@ struct KestrelStream {
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
     std::atomic<bool> capturing{false};
+    mutable std::atomic<uint64_t> api_seq{0};
+    uint64_t hc_stats_seq = 0;
+    const void* hc_stats_input = nullptr;
+    const void* hc_stats_workspace = nullptr;
+    uint64_t hc_stats_tokens = 0;
+    uint32_t hc_stats_dtype = 0;
+    bool hc_stats_valid = false;
     std::mutex mutex;
     std::vector<KestrelMoeTableCacheEntry> moe_tables;
     std::vector<KestrelMistral5MoeTableCacheEntry> mistral5_moe_tables;
@@ -246,6 +253,8 @@ inline KestrelStatus validate_context_stream(const KestrelContext* context,
     if (stream->context != context) {
         return KESTREL_ERR_INVALID_ARG;
     }
+    const_cast<KestrelStream*>(stream)->api_seq.fetch_add(
+        1, std::memory_order_relaxed);
     return KESTREL_OK;
 }
 

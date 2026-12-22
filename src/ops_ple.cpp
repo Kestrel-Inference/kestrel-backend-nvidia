@@ -27,9 +27,11 @@ KestrelStatus api_ple_forward(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelPleForwardArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if (args->flags != 0) {
+        if ((args->flags & ~KESTREL_PLE_FLAG_SUPPORTED_MASK) != 0) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        const bool inputs_prevalidated =
+            (args->flags & KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED) != 0;
         ViewRef hyper;
         ViewRef ngram_rows;
         ViewRef norm_key;
@@ -163,7 +165,8 @@ KestrelStatus api_ple_forward(KestrelContext* context,
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         const bool capturing = is_stream_capturing(stream);
-        const bool skip_metadata = capturing || tokens <= 1;
+        const bool skip_metadata =
+            capturing || inputs_prevalidated || tokens <= 1;
         std::vector<uint32_t> slot_values;
         std::vector<uint32_t> lens_values;
         if (!skip_metadata) {
@@ -348,9 +351,11 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelPleEmbeddedArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if (args->flags != 0) {
+        if ((args->flags & ~KESTREL_PLE_FLAG_SUPPORTED_MASK) != 0) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        const bool inputs_prevalidated =
+            (args->flags & KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED) != 0;
         ViewRef hyper;
         ViewRef embeddings;
         ViewRef norm_key;
@@ -468,7 +473,8 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
         const bool capturing = is_stream_capturing(stream);
-        const bool skip_metadata = capturing || tokens <= 1;
+        const bool skip_metadata =
+            capturing || inputs_prevalidated || tokens <= 1;
         std::vector<uint32_t> slot_values;
         std::vector<uint32_t> lens_values;
         if (!skip_metadata) {
@@ -522,6 +528,11 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
         } else if (tokens == 0) {
             return KESTREL_OK;
         }
+        const WeightDesc key_desc = weight_desc_from_ref(key_weight);
+        const WeightDesc value_desc = weight_desc_from_ref(value_weight);
+        const bool fast_embedded_workspace = ple_fast_embedded_eligible(
+            hyper.dtype, tokens, hc, hidden, embed_dim, kernel, dilation,
+            key_desc, value_desc);
         uint64_t t_channel = 0;
         uint64_t emb_count = 0;
         uint64_t value_count = 0;
@@ -582,6 +593,12 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
         if (status != KESTREL_OK) {
             return status;
         }
+        if (fast_embedded_workspace) {
+            status = checked_mul_u64(tokens, 19460ull, &total_floats);
+            if (status != KESTREL_OK) {
+                return status;
+            }
+        }
         if (total_floats >
             std::numeric_limits<size_t>::max() / sizeof(float)) {
             return KESTREL_ERR_OUT_OF_MEMORY;
@@ -601,8 +618,7 @@ KestrelStatus api_ple_forward_embedded(KestrelContext* context,
             skip_metadata ? reinterpret_cast<const uint32_t*>(query_lens_view.data)
                       : lens_values.data();
         return launch_ple_forward_embedded(
-            hyper.data, embeddings.data, weight_desc_from_ref(key_weight),
-            weight_desc_from_ref(value_weight), norm_key.data,
+            hyper.data, embeddings.data, key_desc, value_desc, norm_key.data,
             norm_query.data, norm_conv.data, conv_weight.data, out.data,
             conv_state.data, seq_slots_arg, query_lens_arg,
             skip_metadata ? 1 : 0, hyper.dtype, tokens, num_slots, hc, hidden,

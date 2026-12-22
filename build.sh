@@ -46,8 +46,8 @@ ARCH_RAW="${KESTREL_NVIDIA_ARCH:-}"
 if [[ -n "${ARCH_RAW//[[:space:]]/}" ]]; then
   while IFS= read -r token; do
     [[ -z "$token" ]] && continue
-    if [[ ! "$token" =~ ^sm_[0-9]+$ ]]; then
-      echo "error: invalid KESTREL_NVIDIA_ARCH entry '$token'; expected sm_<digits> (e.g. sm_86) or a comma/space-separated list (e.g. sm_86,sm_89)" >&2
+    if [[ ! "$token" =~ ^sm_[0-9]+[a-z]?$ ]]; then
+      echo "error: invalid KESTREL_NVIDIA_ARCH entry '$token'; expected sm_<digits>[a-z] (e.g. sm_86, sm_120a) or a comma/space-separated list" >&2
       exit 1
     fi
     add_arch "$token"
@@ -119,6 +119,8 @@ SOURCES=(
   src/kernels_gdn_fast.cu
   src/kernels_ple.cu
   src/kernels_qsa.cu
+  src/kernels_kv_int8.cu
+  src/kernels_fp4.cu
   src/kernels_dflash2.cu
   src/kernels_mistral5_wide.cu
   src/kernels_mistral5_gdp.cu

@@ -22,13 +22,44 @@ extern "C" {
 #define KESTREL_QWEN4_QSA_EXT_NAME "qwen4.qsa.ops"
 #define KESTREL_QWEN4_QSA_EXT_VERSION 1u
 
+/*
+ * Optional input prevalidation flags. Each op accepts only its supported mask
+ * (below); unknown bits (including bit 0 where not otherwise defined) are
+ * rejected with KESTREL_ERR_INVALID_ARG.
+ *
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED (bit 1, value 2): the caller asserts
+ * the device-data invariants that would otherwise require a device-to-host
+ * readback and host validation for the op; the NVIDIA backend skips that
+ * readback and validation and relies on the caller's guarantee. Host-visible
+ * argument validation (views, dtypes, ranks/shapes, overlaps, geometry, scalar
+ * ranges) still runs. Violating an asserted invariant is undefined behavior
+ * (out-of-bounds device reads or invalid outputs). flags without this bit keep
+ * the full validation path. Each op documents the exact asserted invariants.
+ */
+#define KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED (1u << 1)
+
 #define KESTREL_GDN_FLAG_SIGMOID_GATE (1u << 0)
+#define KESTREL_GDN_FLAG_SUPPORTED_MASK \
+    (KESTREL_GDN_FLAG_SIGMOID_GATE | KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
+
+#define KESTREL_PLE_FLAG_SUPPORTED_MASK (KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
+
 #define KESTREL_QSA_INDEXER_FLAG_INTERLEAVED (1u << 0)
+#define KESTREL_QSA_INDEXER_FLAG_SUPPORTED_MASK \
+    (KESTREL_QSA_INDEXER_FLAG_INTERLEAVED | KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
+
+#define KESTREL_QSA_ATTENTION_FLAG_SUPPORTED_MASK \
+    (KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
 
 /*
- * GatedDeltaNet core. flags bit 0 KESTREL_GDN_FLAG_SIGMOID_GATE selects the
- * gated RMSNorm gate (1 = sigmoid, 0 = silu); other bits are rejected with
- * KESTREL_ERR_INVALID_ARG. compute dtype is the dtype of qkv/z/out.
+ * GatedDeltaNet core. flags accepts bit 0 KESTREL_GDN_FLAG_SIGMOID_GATE
+ * (selects the gated RMSNorm gate: 1 = sigmoid, 0 = silu) and bit 1
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED; other bits are rejected with
+ * KESTREL_ERR_INVALID_ARG. With bit 1 the caller asserts seq_slots entries are
+ * < num_slots and distinct within the call and query_lens sum to T; the
+ * backend skips the device-to-host metadata readback/validation when the
+ * multi-token device-metadata workspace fits (otherwise it falls back to the
+ * full validation path). compute dtype is the dtype of qkv/z/out.
  *
  * qkv:        [T, conv_dim] compute dtype; conv_dim = 2*Kd + Vd where
  *             Kd = num_k_heads*key_head_dim and Vd = num_v_heads*value_head_dim
@@ -92,6 +123,64 @@ typedef struct KestrelGdnCoreArgs {
 } KestrelGdnCoreArgs;
 
 /*
+ * GatedDeltaNet core with separate read/write recurrent state views. This is
+ * an additive extension ("qwen4.state.ops", version 1) for out-of-place verify
+ * writes: inputs are validated and computed exactly like KestrelGdnCoreArgs,
+ * but the updated entire state is written to conv_state_out and ssm_state_out
+ * while conv_state_in and ssm_state_in remain untouched. flags accepts the
+ * same mask as KestrelGdnCoreArgs. The four state views have the shapes/dtypes
+ * documented for conv_state/ssm_state above; output state views must not
+ * alias any input/output list view, and input state views must not alias each
+ * other. Backends may return KESTREL_ERR_UNSUPPORTED when the geometry cannot
+ * run the out-of-place fast path (the NVIDIA backend supports key/value head
+ * dim 128, conv_kernel 4, 0 < tokens <= 16, num_k_heads > 0, 0 < num_v_heads
+ * <= 0x7FFFFFFF and num_seqs <= 65535).
+ */
+#define KESTREL_GDN_STATE_OUT_ARGS_V1_SIZE 1960u
+typedef struct KestrelGdnCoreStateOutArgs {
+    uint32_t struct_size;
+    uint32_t flags;
+    KestrelTensorView qkv;
+    KestrelTensorView z;
+    KestrelTensorView b;
+    KestrelTensorView a;
+    KestrelTensorView conv_weight;
+    KestrelTensorView dt_bias;
+    KestrelTensorView a_log;
+    KestrelTensorView norm_weight;
+    KestrelTensorView out;
+    KestrelTensorView conv_state_in;
+    KestrelTensorView ssm_state_in;
+    KestrelTensorView conv_state_out;
+    KestrelTensorView ssm_state_out;
+    KestrelTensorView seq_slots;
+    KestrelTensorView query_lens;
+    float rms_eps;
+    float l2norm_eps;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t key_head_dim;
+    uint32_t value_head_dim;
+    uint32_t conv_kernel;
+    uint32_t reserved0;
+} KestrelGdnCoreStateOutArgs;
+
+/*
+ * Qwen4 state ops extension v1 ("qwen4.state.ops", version 1). struct_size
+ * must be KESTREL_QWEN4_STATE_EXT_V1_SIZE (16 bytes) and version must be
+ * KESTREL_QWEN4_STATE_EXT_VERSION (1). When absent, callers fall back to the
+ * base qwen4.ops extension and in-place state updates.
+ */
+#define KESTREL_QWEN4_STATE_EXT_NAME "qwen4.state.ops"
+#define KESTREL_QWEN4_STATE_EXT_VERSION 1u
+#define KESTREL_QWEN4_STATE_EXT_V1_SIZE 16u
+typedef struct KestrelQwen4StateOpsExtensionV1 {
+    uint32_t struct_size;
+    uint32_t version;
+    KestrelStatus (*gdn_core_state_out)(KestrelContext *, KestrelStream *, const KestrelGdnCoreStateOutArgs *);
+} KestrelQwen4StateOpsExtensionV1;
+
+/*
  * Hyper-connection pre-mix. flags must be 0.
  *
  * input:         [T, hc_count*hidden_size] compute dtype
@@ -153,8 +242,13 @@ typedef struct KestrelHyperConnectionPostArgs {
 } KestrelHyperConnectionPostArgs;
 
 /*
- * Per-layer embedding / PLE forward. flags must be 0. Let H = hidden_size,
- * C = hc_count, CH = C*H, and ple_embed_dim = ngram_heads *
+ * Per-layer embedding / PLE forward. flags accepts only
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED (bit 1); nonzero other bits
+ * (including bit 0) return KESTREL_ERR_INVALID_ARG. With bit 1 the caller
+ * asserts seq_slots entries are < num_slots and distinct within the call,
+ * query_lens sum to T, and every ngram_rows entry is < table_weight rows; the
+ * backend skips the device-to-host metadata readback/validation. Let H =
+ * hidden_size, C = hc_count, CH = C*H, and ple_embed_dim = ngram_heads *
  * head_dim_per_ngram.
  *
  * hyper:         [T, CH] compute dtype
@@ -219,7 +313,11 @@ typedef struct KestrelPleForwardArgs {
 
 /*
  * Per-layer embedding / PLE forward with host-gathered embeddings.
- * flags must be 0. Let H = hidden_size, C = hc_count, CH = C*H, and
+ * flags accepts only KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED (bit 1); other
+ * bits (including bit 0) are rejected with KESTREL_ERR_INVALID_ARG. With bit 1
+ * the caller asserts seq_slots entries are < num_slots and distinct within the
+ * call and query_lens sum to T; the backend skips the device-to-host metadata
+ * readback/validation. Let H = hidden_size, C = hc_count, CH = C*H, and
  * E = ple_embed_dim. Semantics match KestrelPleForwardArgs except that the
  * host supplies the gathered, dequantized embedding rows directly:
  *
@@ -271,12 +369,22 @@ typedef struct KestrelPleEmbeddedArgs {
 } KestrelPleEmbeddedArgs;
 
 /*
- * Qwen4 QSA sparse indexer. flags bit 0
- * KESTREL_QSA_INDEXER_FLAG_INTERLEAVED selects interleaved RoPE pairs; all other
- * bits are rejected with KESTREL_ERR_INVALID_ARG. Let T be the number of query
- * tokens, n_h = num_heads, n_kv = kv_heads, D = head_dim, R =
- * compress_ratio, B = budget, W = B + R - 1, S = number of query sequences,
- * N_slots = pooled_keys.shape[0], G = pooled_keys.shape[1] (maximum groups).
+ * Qwen4 QSA sparse indexer. flags accepts bit 0
+ * KESTREL_QSA_INDEXER_FLAG_INTERLEAVED (interleaved RoPE pairs) and bit 1
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED; other bits are rejected with
+ * KESTREL_ERR_INVALID_ARG. With bit 1 the caller asserts:
+ *   - every positions entry is < cos_sin_cache.shape[0] (max_positions);
+ *   - seq_slots entries are < pooled_keys.shape[0] and distinct within the call;
+ *   - for every sequence, query_len <= seq_len, sum(query_lens) == T, and
+ *     floor(seq_len / compress_ratio) <= pooled_keys.shape[1] (max_groups);
+ *   - when (seq_len - query_len) % compress_ratio != 0,
+ *     tail_group_start_pos[slot] < max_positions.
+ * The backend skips the device-to-host metadata readback/validation and uses
+ * ceil(T / compress_ratio) as the max_new_groups upper bound (as in graph
+ * capture). Let T be the number of query tokens, n_h = num_heads, n_kv =
+ * kv_heads, D = head_dim, R = compress_ratio, B = budget, W = B + R - 1,
+ * S = number of query sequences, N_slots = pooled_keys.shape[0],
+ * G = pooled_keys.shape[1] (maximum groups).
  * n_h must be positive and divisible by n_kv; D, B, R must be positive;
  * rotary_dim must be positive, even, and <= D; B/R is the group budget and
  * budget not divisible by R is padded like the reference.
@@ -353,7 +461,13 @@ typedef struct KestrelQsaIndexerArgs {
 } KestrelQsaIndexerArgs;
 
 /*
- * Qwen4 QSA sparse paged attention. flags must be 0. q, out:
+ * Qwen4 QSA sparse paged attention. flags accepts only
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED (bit 1); other bits (including bit 0)
+ * return KESTREL_ERR_INVALID_ARG. With bit 1 the caller asserts, for every
+ * sequence, query_len <= seq_len, sum(query_lens) == T,
+ * seq_len <= block_table.shape[1] * block_size, and every block_table entry
+ * used by seq_len is in [0, k_cache.shape[0]); the backend skips the
+ * device-to-host metadata readback/validation. q, out:
  * [T, n_q, D] compute dtype; k_cache, v_cache: [num_blocks, block_size, n_kv,
  * D] compute dtype; block_table: [S, max_blocks] INT32; seq_lens: [S] UINT32
  * total KV length; query_lens: [S] UINT32 query token count per sequence

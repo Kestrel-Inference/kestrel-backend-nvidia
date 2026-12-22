@@ -1,6 +1,7 @@
 #include "api_functions.h"
 
 #include "kernels.h"
+#include "kernels_kv_int8.h"
 #include "validation.h"
 
 #include <cstdint>
@@ -23,11 +24,13 @@ KestrelStatus api_rope(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelRopeArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if ((args->flags & ~KESTREL_ROPE_FLAG_INTERLEAVED) != 0) {
+        if ((args->flags & ~KESTREL_ROPE_FLAG_SUPPORTED_MASK) != 0) {
             return KESTREL_ERR_UNSUPPORTED;
         }
         const bool interleaved =
             (args->flags & KESTREL_ROPE_FLAG_INTERLEAVED) != 0;
+        const bool inputs_prevalidated =
+            (args->flags & KESTREL_ROPE_FLAG_INPUTS_PREVALIDATED) != 0;
         ViewRef q;
         OptionalView k_view;
         ViewRef positions;
@@ -90,7 +93,8 @@ KestrelStatus api_rope(KestrelContext* context,
                                            sizeof(uint32_t))) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
-        if (!is_stream_capturing(stream) && tokens > 1) {
+        if (!is_stream_capturing(stream) && tokens > 1 &&
+            !inputs_prevalidated) {
             std::vector<uint32_t> position_values(static_cast<size_t>(tokens));
             status =
                 download_sync(stream, position_values.data(), positions.data,
@@ -128,9 +132,11 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelKvWriteArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if (args->flags != 0) {
+        if ((args->flags & ~KESTREL_KV_WRITE_FLAG_SUPPORTED_MASK) != 0) {
             return KESTREL_ERR_UNSUPPORTED;
         }
+        const bool inputs_prevalidated =
+            (args->flags & KESTREL_KV_WRITE_FLAG_INPUTS_PREVALIDATED) != 0;
         ViewRef k_cache;
         ViewRef v_cache;
         ViewRef k;
@@ -156,14 +162,6 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
         if (status != KESTREL_OK) {
             return status;
         }
-        status = require_float_dtype(k_cache);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        status = require_float_dtype(v_cache);
-        if (status != KESTREL_OK) {
-            return status;
-        }
         status = require_float_dtype(k);
         if (status != KESTREL_OK) {
             return status;
@@ -172,8 +170,28 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
         if (status != KESTREL_OK) {
             return status;
         }
-        if (k_cache.dtype != k.dtype || v_cache.dtype != k.dtype ||
-            v.dtype != k.dtype) {
+        const bool quantized_cache =
+            k_cache.dtype == KESTREL_DTYPE_UINT8 ||
+            v_cache.dtype == KESTREL_DTYPE_UINT8;
+        if (quantized_cache) {
+            if (k_cache.dtype != KESTREL_DTYPE_UINT8 ||
+                v_cache.dtype != KESTREL_DTYPE_UINT8) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+        } else {
+            status = require_float_dtype(k_cache);
+            if (status != KESTREL_OK) {
+                return status;
+            }
+            status = require_float_dtype(v_cache);
+            if (status != KESTREL_OK) {
+                return status;
+            }
+            if (k_cache.dtype != k.dtype || v_cache.dtype != k.dtype) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+        }
+        if (v.dtype != k.dtype) {
             return KESTREL_ERR_INVALID_ARG;
         }
         if (k_cache.rank != 4 || v_cache.rank != 4 || k.rank != 3 ||
@@ -206,6 +224,35 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
             k.shape[2] != head_dim) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        KvInt8LayoutInfo int8_layout{};
+        if (quantized_cache) {
+            if (!kv_int8_layout(num_kv_heads, head_dim, &int8_layout)) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+            uint64_t total_rows = 0;
+            status = checked_mul_u64(num_blocks, block_size, &total_rows);
+            if (status != KESTREL_OK) {
+                return status;
+            }
+            uint64_t cache_bytes = 0;
+            status = checked_mul_u64(total_rows, int8_layout.token_bytes,
+                                     &cache_bytes);
+            if (status != KESTREL_OK) {
+                return status;
+            }
+            if (args->k_cache.buffer == nullptr ||
+                args->v_cache.buffer == nullptr ||
+                args->k_cache.byte_offset >
+                    args->k_cache.buffer->bytes ||
+                cache_bytes >
+                    args->k_cache.buffer->bytes - args->k_cache.byte_offset ||
+                args->v_cache.byte_offset >
+                    args->v_cache.buffer->bytes ||
+                cache_bytes >
+                    args->v_cache.buffer->bytes - args->v_cache.byte_offset) {
+                return KESTREL_ERR_INVALID_ARG;
+            }
+        }
         if (num_tokens == 0) {
             return KESTREL_OK;
         }
@@ -218,7 +265,7 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
                                                sizeof(int32_t))) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
-        if (!is_stream_capturing(stream)) {
+        if (!is_stream_capturing(stream) && !inputs_prevalidated) {
             std::vector<int32_t> slots(static_cast<size_t>(num_tokens));
             status =
                 download_sync(stream, slots.data(), slot_mapping.data,
@@ -234,6 +281,13 @@ KestrelStatus api_kv_cache_write(KestrelContext* context,
                     return KESTREL_ERR_INVALID_ARG;
                 }
             }
+        }
+        if (quantized_cache) {
+            return launch_kv_cache_write_int8(
+                k.dtype, k.data, v.data, k_cache.data, v_cache.data,
+                reinterpret_cast<const int32_t*>(slot_mapping.data),
+                num_tokens, num_blocks, block_size, num_kv_heads, head_dim,
+                stream->cuda_stream);
         }
         return launch_kv_cache_write(
             k.data, v.data, k_cache.data, v_cache.data,

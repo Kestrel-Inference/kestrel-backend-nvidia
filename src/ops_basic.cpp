@@ -24,9 +24,11 @@ KestrelStatus api_embedding_lookup(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelEmbeddingArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if (args->flags != 0) {
+        if ((args->flags & ~KESTREL_EMBEDDING_FLAG_SUPPORTED_MASK) != 0) {
             return KESTREL_ERR_UNSUPPORTED;
         }
+        const bool inputs_prevalidated =
+            (args->flags & KESTREL_EMBEDDING_FLAG_INPUTS_PREVALIDATED) != 0;
         if (args->weight == nullptr) {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -74,7 +76,7 @@ KestrelStatus api_embedding_lookup(KestrelContext* context,
                                            sizeof(uint32_t))) {
             return KESTREL_ERR_OUT_OF_MEMORY;
         }
-        if (!is_stream_capturing(stream)) {
+        if (!is_stream_capturing(stream) && !inputs_prevalidated) {
             std::vector<uint32_t> token_values(static_cast<size_t>(tokens));
             status = download_sync(stream, token_values.data(), token_ids.data,
                                    static_cast<size_t>(tokens) *

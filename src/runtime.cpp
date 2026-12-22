@@ -11,6 +11,9 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
+#include <thread>
+#include <vector>
 
 namespace kestrel_nvidia {
 
@@ -118,7 +121,126 @@ KestrelStatus resolve_source(const KestrelContext* context,
     return KESTREL_ERR_UNSUPPORTED;
 }
 
+struct PinnedStageBuffer {
+    void* host = nullptr;
+    size_t capacity = 0;
+    cudaEvent_t event = nullptr;
+    /* 0 = free, 1 = reserved by a caller, 2 = DMA in flight on an event. */
+    int state = 0;
+};
+
+std::mutex g_pinned_stage_mutex;
+std::vector<PinnedStageBuffer*> g_pinned_stages;
+size_t g_pinned_stage_bytes = 0;
+constexpr size_t kPinnedStageLimitBytes = 256ull * 1024 * 1024;
+constexpr size_t kPinnedStageMinBytes = 64ull * 1024;
+
 }  // namespace
+
+bool pinned_stage_acquire(size_t bytes, void** out_host, void** out_token) {
+    if (bytes == 0 || out_host == nullptr || out_token == nullptr) {
+        return false;
+    }
+    *out_host = nullptr;
+    *out_token = nullptr;
+    std::lock_guard<std::mutex> lock(g_pinned_stage_mutex);
+    for (PinnedStageBuffer* buffer : g_pinned_stages) {
+        if (buffer->state == 2) {
+            cudaError_t query = cudaEventQuery(buffer->event);
+            if (query == cudaSuccess) {
+                buffer->state = 0;
+            } else if (query != cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                buffer->state = 0;
+            }
+        }
+    }
+    for (PinnedStageBuffer* buffer : g_pinned_stages) {
+        if (buffer->state == 0 && buffer->capacity >= bytes) {
+            buffer->state = 1;
+            *out_host = buffer->host;
+            *out_token = buffer;
+            return true;
+        }
+    }
+    if (bytes > kPinnedStageLimitBytes ||
+        g_pinned_stage_bytes > kPinnedStageLimitBytes - bytes) {
+        return false;
+    }
+    size_t alloc_bytes = bytes < kPinnedStageMinBytes ? kPinnedStageMinBytes : bytes;
+    if (alloc_bytes > kPinnedStageLimitBytes ||
+        alloc_bytes > kPinnedStageLimitBytes - g_pinned_stage_bytes) {
+        alloc_bytes = bytes;
+    }
+    void* host = nullptr;
+    cudaError_t error =
+        cudaHostAlloc(&host, alloc_bytes, cudaHostAllocDefault);
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cudaEvent_t event = nullptr;
+    error = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFreeHost(host);
+        return false;
+    }
+    auto* buffer = new (std::nothrow) PinnedStageBuffer();
+    if (buffer == nullptr) {
+        (void)cudaEventDestroy(event);
+        (void)cudaFreeHost(host);
+        return false;
+    }
+    buffer->host = host;
+    buffer->capacity = alloc_bytes;
+    buffer->event = event;
+    buffer->state = 1;
+    g_pinned_stages.push_back(buffer);
+    g_pinned_stage_bytes += alloc_bytes;
+    *out_host = host;
+    *out_token = buffer;
+    return true;
+}
+
+KestrelStatus pinned_stage_commit(void* token, cudaStream_t stream) {
+    if (token == nullptr) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    auto* buffer = static_cast<PinnedStageBuffer*>(token);
+    std::lock_guard<std::mutex> lock(g_pinned_stage_mutex);
+    cudaError_t error = cudaEventRecord(buffer->event, stream);
+    if (error != cudaSuccess) {
+        buffer->state = 0;
+        return cuda_to_status(error);
+    }
+    buffer->state = 2;
+    return KESTREL_OK;
+}
+
+void pinned_stage_abort(void* token) {
+    if (token == nullptr) {
+        return;
+    }
+    auto* buffer = static_cast<PinnedStageBuffer*>(token);
+    std::lock_guard<std::mutex> lock(g_pinned_stage_mutex);
+    buffer->state = 0;
+}
+
+void pinned_stage_release_all() {
+    std::lock_guard<std::mutex> lock(g_pinned_stage_mutex);
+    for (PinnedStageBuffer* buffer : g_pinned_stages) {
+        if (buffer->event != nullptr) {
+            (void)cudaEventDestroy(buffer->event);
+        }
+        if (buffer->host != nullptr) {
+            (void)cudaFreeHost(buffer->host);
+        }
+        delete buffer;
+    }
+    g_pinned_stages.clear();
+    g_pinned_stage_bytes = 0;
+}
 
 KestrelStatus api_plugin_release(KestrelPlugin* plugin) {
     return guarded([&]() -> KestrelStatus {
@@ -126,6 +248,7 @@ KestrelStatus api_plugin_release(KestrelPlugin* plugin) {
         if (status != KESTREL_OK) {
             return status;
         }
+        pinned_stage_release_all();
         plugin->magic = 0;
         delete plugin;
         return KESTREL_OK;
@@ -505,6 +628,31 @@ KestrelStatus api_stream_destroy(KestrelStream* stream) {
     });
 }
 
+
+namespace {
+
+/* Low-latency completion wait for tiny pinned D2H route readbacks. Blocking
+ * cudaStreamSynchronize can sleep/yield for hundreds of microseconds on tiny
+ * transfers; active polling keeps host wake-up latency to a few us. */
+cudaError_t spin_wait_stream(cudaStream_t stream) {
+    unsigned spins = 0;
+    for (;;) {
+        cudaError_t error = cudaStreamQuery(stream);
+        if (error == cudaSuccess) {
+            return cudaSuccess;
+        }
+        if (error != cudaErrorNotReady) {
+            return error;
+        }
+        ++spins;
+        if ((spins & 0xFFu) == 0u) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+}  // namespace
+
 KestrelStatus api_stream_sync(KestrelStream* stream) {
     return guarded([&]() -> KestrelStatus {
         if (!validate_magic(stream, kMagicStream)) {
@@ -663,6 +811,7 @@ KestrelStatus api_copy_h2d(KestrelStream* stream,
         if (stream->context != dst->context) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        stream->api_seq.fetch_add(1, std::memory_order_relaxed);
         if (bytes > 0 && src == nullptr) {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -684,14 +833,41 @@ KestrelStatus api_copy_h2d(KestrelStream* stream,
             return status;
         }
         auto* target = static_cast<uint8_t*>(dst->device_ptr) + offset;
+        cudaPointerAttributes attrs{};
+        cudaError_t attr_error = cudaPointerGetAttributes(&attrs, src);
+        if (attr_error != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        const bool pinned_host =
+            attr_error == cudaSuccess && attrs.type == cudaMemoryTypeHost;
+        if (pinned_host) {
+            void* staged = nullptr;
+            void* token = nullptr;
+            if (pinned_stage_acquire(count, &staged, &token)) {
+                std::memcpy(staged, src, count);
+                cudaError_t error = cudaMemcpyAsync(
+                    target, staged, count, cudaMemcpyHostToDevice,
+                    stream->cuda_stream);
+                if (error != cudaSuccess) {
+                    (void)cudaStreamSynchronize(stream->cuda_stream);
+                    pinned_stage_abort(token);
+                    return cuda_to_status(error);
+                }
+                return pinned_stage_commit(token, stream->cuda_stream);
+            }
+        }
+        /* Pageable host memory is staged into driver/internal pinned memory
+         * before cudaMemcpyAsync returns, so the source is safe to release and
+         * consumers on this stream are ordered after the copy. */
         cudaError_t error = cudaMemcpyAsync(target, src, count,
                                             cudaMemcpyHostToDevice,
                                             stream->cuda_stream);
         if (error != cudaSuccess) {
             return cuda_to_status(error);
         }
-        /* The host source is only guaranteed valid for this call. */
-        error = cudaStreamSynchronize(stream->cuda_stream);
+        if (attr_error != cudaSuccess || attrs.type != cudaMemoryTypeUnregistered) {
+            error = cudaStreamSynchronize(stream->cuda_stream);
+        }
         return cuda_to_status(error);
     });
 }
@@ -709,6 +885,7 @@ KestrelStatus api_copy_d2h(KestrelStream* stream,
         if (stream->context != src->context) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        stream->api_seq.fetch_add(1, std::memory_order_relaxed);
         if (bytes > 0 && dst == nullptr) {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -730,14 +907,24 @@ KestrelStatus api_copy_d2h(KestrelStream* stream,
             return status;
         }
         auto* source = static_cast<uint8_t*>(src->device_ptr) + offset;
+        cudaPointerAttributes attrs{};
+        cudaError_t attr_error = cudaPointerGetAttributes(&attrs, dst);
+        if (attr_error != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        const bool pinned_dst =
+            attr_error == cudaSuccess && attrs.type == cudaMemoryTypeHost;
         cudaError_t error = cudaMemcpyAsync(dst, source, count,
                                             cudaMemcpyDeviceToHost,
                                             stream->cuda_stream);
         if (error != cudaSuccess) {
             return cuda_to_status(error);
         }
-        /* Callers may consume the host destination immediately after return. */
-        error = cudaStreamSynchronize(stream->cuda_stream);
+        /* Callers may consume the host destination immediately after return.
+         * Pinned destinations are tiny decode route readbacks: spin-poll so
+         * host wake-up latency stays low instead of sleeping in the driver. */
+        error = pinned_dst ? spin_wait_stream(stream->cuda_stream)
+                           : cudaStreamSynchronize(stream->cuda_stream);
         return cuda_to_status(error);
     });
 }
@@ -757,6 +944,7 @@ KestrelStatus api_copy_d2d(KestrelStream* stream,
         if (stream->context != dst->context || stream->context != src->context) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        stream->api_seq.fetch_add(1, std::memory_order_relaxed);
         size_t doff = 0;
         size_t dcount = 0;
         size_t soff = 0;
@@ -823,6 +1011,7 @@ KestrelStatus api_memset_bytes(KestrelStream* stream,
         if (stream->context != dst->context) {
             return KESTREL_ERR_INVALID_ARG;
         }
+        stream->api_seq.fetch_add(1, std::memory_order_relaxed);
         size_t offset = 0;
         size_t count = 0;
         KestrelStatus status =

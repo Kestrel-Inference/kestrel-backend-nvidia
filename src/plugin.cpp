@@ -5,6 +5,7 @@
 #include "api_functions.h"
 #include "kestrel_glimmer_ext_v1.h"
 #include "kestrel_mistral5_ext_v1.h"
+#include "kestrel_qwen4_moe_ext_v1.h"
 #include "kestrel_vision_ext_v1.h"
 #include "types.h"
 
@@ -44,9 +45,18 @@ static_assert(sizeof(KestrelExpertUpload) == 136,
               "KestrelExpertUpload layout mismatch");
 static_assert(alignof(KestrelExpertUpload) == 8,
               "KestrelExpertUpload alignment mismatch");
+static_assert(sizeof(KestrelGdnCoreStateOutArgs) ==
+                  KESTREL_GDN_STATE_OUT_ARGS_V1_SIZE,
+              "KestrelGdnCoreStateOutArgs layout mismatch");
+static_assert(sizeof(KestrelQwen4StateOpsExtensionV1) ==
+                  KESTREL_QWEN4_STATE_EXT_V1_SIZE,
+              "KestrelQwen4StateOpsExtensionV1 layout mismatch");
 static_assert(sizeof(KestrelQwen4OpsExtensionV1) ==
                   KESTREL_QWEN4_OPS_EXT_V1_SIZE,
               "KestrelQwen4OpsExtensionV1 layout mismatch");
+static_assert(sizeof(KestrelQwen4MoeExtensionV1) ==
+                  KESTREL_QWEN4_MOE_EXT_V1_SIZE,
+              "KestrelQwen4MoeExtensionV1 layout mismatch");
 static_assert(sizeof(KestrelQwen4QsaExtensionV1) ==
                   KESTREL_QWEN4_QSA_EXT_V1_SIZE,
               "KestrelQwen4QsaExtensionV1 layout mismatch");
@@ -217,11 +227,23 @@ const KestrelQwen4OpsExtensionV1 kQwen4OpsExtension = {
     &api_ple_forward_embedded,
 };
 
+const KestrelQwen4MoeExtensionV1 kQwen4MoeExtension = {
+    static_cast<uint32_t>(sizeof(KestrelQwen4MoeExtensionV1)),
+    KESTREL_QWEN4_MOE_EXT_VERSION,
+    &api_moe_forward_cached_resume,
+};
+
 const KestrelQwen4QsaExtensionV1 kQwen4QsaExtension = {
     static_cast<uint32_t>(sizeof(KestrelQwen4QsaExtensionV1)),
     KESTREL_QWEN4_QSA_EXT_VERSION,
     &api_qsa_indexer,
     &api_qsa_attention,
+};
+
+const KestrelQwen4StateOpsExtensionV1 kQwen4StateExtension = {
+    static_cast<uint32_t>(sizeof(KestrelQwen4StateOpsExtensionV1)),
+    KESTREL_QWEN4_STATE_EXT_VERSION,
+    &api_gdn_core_state_out,
 };
 
 const KestrelDflash2ExtensionV1 kDflash2Extension = {
@@ -351,12 +373,24 @@ KestrelStatus api_query_extension(KestrelPlugin* plugin,
             info.version = KESTREL_QWEN4_OPS_EXT_VERSION;
             info.vtable = &kQwen4OpsExtension;
             info.vtable_size = static_cast<uint32_t>(sizeof(kQwen4OpsExtension));
+        } else if (std::strcmp(name, KESTREL_QWEN4_MOE_EXT_NAME) == 0 &&
+                   want_version == KESTREL_QWEN4_MOE_EXT_VERSION) {
+            info.version = KESTREL_QWEN4_MOE_EXT_VERSION;
+            info.vtable = &kQwen4MoeExtension;
+            info.vtable_size =
+                static_cast<uint32_t>(sizeof(kQwen4MoeExtension));
         } else if (std::strcmp(name, KESTREL_QWEN4_QSA_EXT_NAME) == 0 &&
                    want_version == KESTREL_QWEN4_QSA_EXT_VERSION) {
             info.version = KESTREL_QWEN4_QSA_EXT_VERSION;
             info.vtable = &kQwen4QsaExtension;
             info.vtable_size =
                 static_cast<uint32_t>(sizeof(kQwen4QsaExtension));
+        } else if (std::strcmp(name, KESTREL_QWEN4_STATE_EXT_NAME) == 0 &&
+                   want_version == KESTREL_QWEN4_STATE_EXT_VERSION) {
+            info.version = KESTREL_QWEN4_STATE_EXT_VERSION;
+            info.vtable = &kQwen4StateExtension;
+            info.vtable_size =
+                static_cast<uint32_t>(sizeof(kQwen4StateExtension));
         } else if (std::strcmp(name, KESTREL_DFLASH2_EXT_NAME) == 0 &&
                    want_version == KESTREL_DFLASH2_EXT_VERSION) {
             info.version = KESTREL_DFLASH2_EXT_VERSION;

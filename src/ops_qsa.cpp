@@ -1,6 +1,7 @@
 #include "api_functions.h"
 
 #include "kernels.h"
+#include "ops_qsa_int8.h"
 #include "kestrel_qwen4_ext_v1.h"
 #include "validation.h"
 
@@ -15,7 +16,8 @@ namespace kestrel_nvidia {
 
 namespace {
 
-constexpr uint32_t kQsaIndexerFlagMask = KESTREL_QSA_INDEXER_FLAG_INTERLEAVED;
+constexpr uint32_t kQsaIndexerFlagMask =
+    KESTREL_QSA_INDEXER_FLAG_SUPPORTED_MASK;
 
 KestrelStatus validate_common_views(const KestrelContext* context,
                                    const KestrelQsaIndexerArgs* args,
@@ -144,6 +146,8 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
     if ((args->flags & ~kQsaIndexerFlagMask) != 0) {
         return KESTREL_ERR_INVALID_ARG;
     }
+    const bool inputs_prevalidated =
+        (args->flags & KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED) != 0;
     ViewRef q, k_raw, k_norm, positions, cache, seq_slots, seq_lens,
         query_lens, pooled, tail, tail_pos, selected;
     status = validate_common_views(context, args, &q, &k_raw, &k_norm,
@@ -181,7 +185,7 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
         return KESTREL_ERR_INVALID_ARG;
     }
     uint64_t max_new_groups = 0;
-    if (is_stream_capturing(stream) || tokens <= 1) {
+    if (is_stream_capturing(stream) || inputs_prevalidated || tokens <= 1) {
         if (tokens == 0) return KESTREL_OK;
         const uint64_t upper_groups =
             (tokens + args->compress_ratio - 1) / args->compress_ratio;
@@ -276,34 +280,54 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
     if (status != KESTREL_OK) return status;
     const int interleaved =
         (args->flags & KESTREL_QSA_INDEXER_FLAG_INTERLEAVED) != 0 ? 1 : 0;
-    status = launch_qsa_indexer_pool(
-        k_raw.data, k_norm.data,
-        reinterpret_cast<const uint32_t*>(positions.data),
-        reinterpret_cast<const float*>(cache.data),
-        reinterpret_cast<const uint32_t*>(seq_slots.data),
-        reinterpret_cast<const uint32_t*>(seq_lens.data),
-        reinterpret_cast<const uint32_t*>(query_lens.data),
-        pooled.data, tail.data,
-        reinterpret_cast<const uint32_t*>(tail_pos.data), q.dtype, tokens,
-        num_seqs, num_slots, max_groups, args->num_heads, args->kv_heads,
-        args->head_dim, args->compress_ratio, args->rotary_dim, max_positions,
-        max_new_groups, interleaved, args->eps, stream->cuda_stream);
-    if (status != KESTREL_OK) return status;
-    status = launch_qsa_indexer_tail_keys(
-        k_raw.data, reinterpret_cast<const uint32_t*>(seq_slots.data),
-        reinterpret_cast<const uint32_t*>(seq_lens.data),
-        reinterpret_cast<const uint32_t*>(query_lens.data), tail.data, q.dtype,
-        tokens, num_seqs, num_slots, args->kv_heads, args->head_dim,
-        args->compress_ratio, stream->cuda_stream);
-    if (status != KESTREL_OK) return status;
-    status = launch_qsa_indexer_tail_pos(
-        reinterpret_cast<const uint32_t*>(positions.data),
-        reinterpret_cast<const uint32_t*>(seq_slots.data),
-        reinterpret_cast<const uint32_t*>(seq_lens.data),
-        reinterpret_cast<const uint32_t*>(query_lens.data),
-        reinterpret_cast<uint32_t*>(tail_pos.data), tail.data, q.dtype,
-        num_seqs, tokens, args->kv_heads, args->head_dim,
-        args->compress_ratio, stream->cuda_stream);
+    const bool fused_decode_prep =
+        num_seqs == 1 && tokens > 0 && tokens <= 16 && num_slots >= 1 &&
+        args->kv_heads == 1 && args->head_dim == 128 &&
+        max_new_groups <= 32;
+    if (fused_decode_prep) {
+        status = launch_qsa_indexer_prep_decode(
+            k_raw.data, k_norm.data,
+            reinterpret_cast<const uint32_t*>(positions.data),
+            reinterpret_cast<const float*>(cache.data),
+            reinterpret_cast<const uint32_t*>(seq_slots.data),
+            reinterpret_cast<const uint32_t*>(seq_lens.data),
+            reinterpret_cast<const uint32_t*>(query_lens.data),
+            pooled.data, tail.data,
+            reinterpret_cast<uint32_t*>(tail_pos.data), q.dtype, tokens,
+            max_groups, args->kv_heads, args->head_dim, args->compress_ratio,
+            args->rotary_dim, max_positions, max_new_groups, interleaved,
+            args->eps, stream->cuda_stream);
+    } else {
+        status = launch_qsa_indexer_pool(
+            k_raw.data, k_norm.data,
+            reinterpret_cast<const uint32_t*>(positions.data),
+            reinterpret_cast<const float*>(cache.data),
+            reinterpret_cast<const uint32_t*>(seq_slots.data),
+            reinterpret_cast<const uint32_t*>(seq_lens.data),
+            reinterpret_cast<const uint32_t*>(query_lens.data),
+            pooled.data, tail.data,
+            reinterpret_cast<const uint32_t*>(tail_pos.data), q.dtype, tokens,
+            num_seqs, num_slots, max_groups, args->num_heads, args->kv_heads,
+            args->head_dim, args->compress_ratio, args->rotary_dim,
+            max_positions, max_new_groups, interleaved, args->eps,
+            stream->cuda_stream);
+        if (status != KESTREL_OK) return status;
+        status = launch_qsa_indexer_tail_keys(
+            k_raw.data, reinterpret_cast<const uint32_t*>(seq_slots.data),
+            reinterpret_cast<const uint32_t*>(seq_lens.data),
+            reinterpret_cast<const uint32_t*>(query_lens.data), tail.data,
+            q.dtype, tokens, num_seqs, num_slots, args->kv_heads,
+            args->head_dim, args->compress_ratio, stream->cuda_stream);
+        if (status != KESTREL_OK) return status;
+        status = launch_qsa_indexer_tail_pos(
+            reinterpret_cast<const uint32_t*>(positions.data),
+            reinterpret_cast<const uint32_t*>(seq_slots.data),
+            reinterpret_cast<const uint32_t*>(seq_lens.data),
+            reinterpret_cast<const uint32_t*>(query_lens.data),
+            reinterpret_cast<uint32_t*>(tail_pos.data), tail.data, q.dtype,
+            num_seqs, tokens, args->kv_heads, args->head_dim,
+            args->compress_ratio, stream->cuda_stream);
+    }
     if (status != KESTREL_OK) return status;
     return launch_qsa_indexer_select(
         q.data, pooled.data, reinterpret_cast<const uint32_t*>(seq_slots.data),
@@ -325,7 +349,11 @@ KestrelStatus run_qsa_attention(const KestrelContext* context,
     if (args->struct_size < sizeof(KestrelQsaAttentionArgs)) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (args->flags != 0) return KESTREL_ERR_INVALID_ARG;
+    if ((args->flags & ~KESTREL_QSA_ATTENTION_FLAG_SUPPORTED_MASK) != 0) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    const bool inputs_prevalidated =
+        (args->flags & KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED) != 0;
     ViewRef q, k_cache, v_cache, out, block_table, seq_lens_view,
         query_lens_view, selected;
     status = parse_required_view(context, args->q, &q);
@@ -345,17 +373,26 @@ KestrelStatus run_qsa_attention(const KestrelContext* context,
     status = parse_required_view(context, args->selected_indices, &selected);
     if (status != KESTREL_OK) return status;
     if (args->q.buffer == args->out.buffer) return KESTREL_ERR_INVALID_ARG;
+    const bool quantized_cache =
+        qsa_attention_int8_cache(k_cache, v_cache);
     status = require_float_dtype(q);
-    if (status != KESTREL_OK) return status;
-    status = require_float_dtype(k_cache);
-    if (status != KESTREL_OK) return status;
-    status = require_float_dtype(v_cache);
     if (status != KESTREL_OK) return status;
     status = require_float_dtype(out);
     if (status != KESTREL_OK) return status;
-    if (k_cache.dtype != q.dtype || v_cache.dtype != q.dtype ||
-        out.dtype != q.dtype) {
-        return KESTREL_ERR_INVALID_ARG;
+    if (out.dtype != q.dtype) return KESTREL_ERR_INVALID_ARG;
+    if (quantized_cache) {
+        if (k_cache.dtype != KESTREL_DTYPE_UINT8 ||
+            v_cache.dtype != KESTREL_DTYPE_UINT8) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+    } else {
+        status = require_float_dtype(k_cache);
+        if (status != KESTREL_OK) return status;
+        status = require_float_dtype(v_cache);
+        if (status != KESTREL_OK) return status;
+        if (k_cache.dtype != q.dtype || v_cache.dtype != q.dtype) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
     }
     status = require_dtype(block_table, KESTREL_DTYPE_INT32);
     if (status != KESTREL_OK) return status;
@@ -407,7 +444,8 @@ KestrelStatus run_qsa_attention(const KestrelContext* context,
     if (num_tokens > 0 && num_seqs == 0) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (!is_stream_capturing(stream) && num_tokens > 1) {
+    if (!is_stream_capturing(stream) && !inputs_prevalidated &&
+        num_tokens > 1) {
         std::vector<uint32_t> seq_lens(static_cast<size_t>(num_seqs));
         std::vector<uint32_t> query_lens(static_cast<size_t>(num_seqs));
         if (num_seqs > 0) {
@@ -475,9 +513,48 @@ KestrelStatus run_qsa_attention(const KestrelContext* context,
     if (attribute_error != cudaSuccess) {
         return cuda_to_status(attribute_error);
     }
-    uint64_t split_count = qsa_attention_choose_splits(
-        pairs, selected_width, d,
-        sm_count > 0 ? static_cast<uint64_t>(sm_count) : 0);
+    if (quantized_cache) {
+        return dispatch_qsa_attention_int8(
+            context, stream, args, q, k_cache, v_cache, out, block_table,
+            seq_lens_view, query_lens_view, selected, num_tokens, num_seqs,
+            max_blocks, num_blocks, nq, nkv, d, block_size, selected_width,
+            args->softmax_scale, sm_count);
+    }
+    /* Tensor-core prefill paths (8-query union MMA for dense small contexts,
+     * direct-selected per-query MMA otherwise) handle the Qwen4 35B geometry
+     * (d=256, 16 q heads, 2 kv heads) for 16-bit dtypes, one sequence,
+     * tokens >= 8, and any 32-bit cache row count (including 64K contexts).
+     * Both are non-split kernels; keep split planning for the GQA fallback
+     * used by smaller decode batches. */
+    uint64_t mma_max_kv = 0;
+    const bool mma_prefill =
+        (q.dtype == KESTREL_DTYPE_F16 || q.dtype == KESTREL_DTYPE_BF16) &&
+        d == 256 && nq == 16 && nkv == 2 && num_seqs == 1 &&
+        num_tokens >= 8 &&
+        checked_mul_u64(max_blocks, block_size, &mma_max_kv) == KESTREL_OK &&
+        mma_max_kv > 0 && mma_max_kv <= 0xFFFFFFFEull;
+    uint64_t split_count = 1;
+    if (!mma_prefill) {
+        /* The GQA attention kernel groups 4 q-heads per block and kv-head
+         * subgroup, so its natural parallel unit count is smaller than
+         * num_tokens * num_q_heads; plan splits against those block units
+         * so decode / verify keep the device busy. */
+        uint64_t split_units = pairs;
+        if (d == 256 && nkv > 0 && (nq % nkv) == 0) {
+            const uint64_t group_size = nq / nkv;
+            if (group_size >= 4 && (group_size % 4) == 0) {
+                uint64_t blocks = 0;
+                if (checked_mul_u64(num_tokens, nkv, &blocks) == KESTREL_OK &&
+                    checked_mul_u64(blocks, group_size / 4, &blocks) ==
+                        KESTREL_OK) {
+                    split_units = blocks;
+                }
+            }
+        }
+        split_count = qsa_attention_choose_splits(
+            split_units, selected_width, d,
+            sm_count > 0 ? static_cast<uint64_t>(sm_count) : 0);
+    }
     void* split_workspace = nullptr;
     size_t split_workspace_floats = 0;
     std::unique_lock<std::mutex> lock(stream->mutex, std::defer_lock);

@@ -21,6 +21,30 @@ extern "C" {
 #define KESTREL_DFLASH2_EXT_VERSION 1u
 
 /*
+ * Optional flags for KestrelDflash2AttentionArgs and
+ * KestrelDflash2SelectorArgs. Unknown bits (including bit 0, value 1) return
+ * KESTREL_ERR_INVALID_ARG.
+ *
+ * KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED (bit 1, value 2): the caller
+ * asserts the device-data invariants that would otherwise require a
+ * device-to-host readback and host validation:
+ *   - dflash2_attention: positions is contiguous and increases by exactly 1
+ *     within the block (positions[r] == positions[0] + r for every row r).
+ *   - dflash2_selector: every candidate_ids entry is < vocab, anchor_id <
+ *     vocab, and every uniforms value used for sampling (temperature > 0) is
+ *     finite and in [0, 1).
+ * The backend skips those device-data validations and relies on the caller's
+ * guarantee; violating an asserted invariant is undefined behavior
+ * (out-of-bounds device reads or invalid outputs). Host-visible argument
+ * validation still runs: views, dtypes, shapes, overlaps, geometry, scalar
+ * ranges (including anchor_id < vocab), and temperature/uniform presence
+ * rules. flags == 0 keeps the full validation path.
+ */
+#define KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED (1u << 1)
+#define KESTREL_DFLASH2_FLAG_SUPPORTED_MASK \
+    (KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED)
+
+/*
  * DFlash2 grouped dynamic causal convolution. flags must be 0
  * (nonzero returns KESTREL_ERR_INVALID_ARG). All tensor views use the same
  * compute dtype (F32/F16/BF16) and are dense row-major. Let T =
@@ -67,7 +91,12 @@ typedef struct KestrelDflash2ConvArgs {
 
 /*
  * DFlash2 sliding-window causal GQA attention over a per-layer ring KV cache.
- * flags must be 0. All tensor views use the same compute dtype
+ * flags accepts only KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED (bit 1); with
+ * that bit set the caller additionally asserts that positions is contiguous
+ * and increases by 1 (positions[r] == positions[0] + r), and the backend skips
+ * the device-to-host positions check. Unknown flag bits return
+ * KESTREL_ERR_INVALID_ARG. When T <= 1 the contiguity check is vacuous and no
+ * host validation readback occurs. All tensor views use the same compute dtype
  * (F32/F16/BF16). T is one draft block: T must equal block_size and
  * block_size > 0 (otherwise KESTREL_ERR_INVALID_ARG). n_q = num_q_heads > 0,
  * n_kv = num_kv_heads > 0, n_q divisible by n_kv, D = head_dim > 0,
@@ -113,7 +142,12 @@ typedef struct KestrelDflash2AttentionArgs {
 } KestrelDflash2AttentionArgs;
 
 /*
- * DFlash2 candidate selector. flags must be 0. Let R = rows,
+ * DFlash2 candidate selector. flags accepts only
+ * KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED (bit 1); with that bit set the
+ * caller asserts that every candidate_ids entry is < vocab, anchor_id < vocab,
+ * and every uniforms value used when temperature > 0 is finite and in [0, 1),
+ * and the backend skips the device-to-host candidate and uniform checks.
+ * Unknown flag bits return KESTREL_ERR_INVALID_ARG. Let R = rows,
  * K = topk, D = rank, V = vocab; all must be positive.
  *
  * hidden_proj: [R, D] F32/F16/BF16 (converted to F32 internally)

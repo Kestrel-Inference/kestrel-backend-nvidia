@@ -856,8 +856,13 @@ KestrelStatus launch_gdn_typed(const T* qkv,
         gdn_multi_token_workspace_floats(tokens, conv_dim, extra_floats,
                                          &multi_floats) &&
         static_cast<uint64_t>(workspace_floats) >= multi_floats;
-    /* Device-driven capture needs the fast-state multi-token layout; other shapes reject cleanly. */
-    if (device_meta && !multi_mode) {
+    const bool fast_device_ok =
+        k_dim == 128 && v_dim == 128 && kernel == 4 && num_k_heads > 0 &&
+        num_v_heads > 0 && num_v_heads <= 0x7FFFFFFFull &&
+        num_seqs > 0 && num_seqs <= 65535u;
+    /* Device-driven capture needs the fast-state multi-token layout or the
+     * fused 128-dim fast path, which reads device metadata directly. */
+    if (device_meta && !multi_mode && !fast_device_ok) {
         return KESTREL_ERR_UNSUPPORTED;
     }
     if (device_meta && num_seqs == 0) {
@@ -870,7 +875,7 @@ KestrelStatus launch_gdn_typed(const T* qkv,
             conv_state, ssm_state, seq_slots, query_lens,
             metadata_on_device, dtype, tokens, num_k_heads, num_v_heads,
             k_dim, v_dim, kernel, num_seqs, rms_eps, l2norm_eps,
-            sigmoid_gate, stream);
+            sigmoid_gate, workspace, workspace_floats, stream);
     }
     const uint64_t conv_out_floats =
         multi_mode ? tokens * conv_dim : conv_dim;

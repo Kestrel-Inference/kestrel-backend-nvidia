@@ -41,6 +41,7 @@ __global__ void nvfp4_mma(const __nv_bfloat16* __restrict__ a, WeightDesc w,
                           __nv_bfloat16* __restrict__ out, uint64_t m,
                           uint64_t n, uint64_t k) {
 #if __CUDA_ARCH__ >= 800
+    kestrel_pdl_trigger();
     const uint64_t base = static_cast<uint64_t>(blockIdx.y) * (8 * Tiles);
     const unsigned lane = threadIdx.x & 31u;
     const unsigned group = lane >> 2;

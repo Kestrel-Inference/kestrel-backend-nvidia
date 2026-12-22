@@ -14,7 +14,30 @@ namespace kestrel_nvidia {
 
 namespace {
 
-constexpr size_t kTopkThreads = 256;
+constexpr uint32_t kDflash2SupportedFlags =
+    KESTREL_DFLASH2_FLAG_SUPPORTED_MASK;
+constexpr uint64_t kTopkRegMaxK = 16;
+constexpr uint64_t kTopkRegWideMaxK = 32;
+constexpr uint64_t kTopkRegThreads = 512;
+constexpr uint64_t kTopkRegWideThreads = 256;
+constexpr uint64_t kTopkMaxThreads = 512;
+
+uint64_t topk_shared_requirement(uint64_t threads, uint64_t stride) {
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    if (stride > max / 8u) return max;
+    const uint64_t row_bytes = stride * 8u;
+    const uint64_t merge_bytes = (threads / 32u) * 24u;
+    if (threads > (max - merge_bytes) / row_bytes) return max;
+    return threads * row_bytes + merge_bytes;
+}
+
+bool dflash2_flags_supported(uint32_t flags) {
+    return (flags & ~kDflash2SupportedFlags) == 0u;
+}
+
+bool dflash2_inputs_prevalidated(uint32_t flags) {
+    return (flags & KESTREL_DFLASH2_FLAG_INPUTS_PREVALIDATED) != 0u;
+}
 
 KestrelStatus run_dflash2_conv(const KestrelContext* context,
                               KestrelStream* stream,
@@ -89,7 +112,8 @@ KestrelStatus run_dflash2_attention(const KestrelContext* context,
     if (args->struct_size < sizeof(KestrelDflash2AttentionArgs)) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (args->flags != 0) return KESTREL_ERR_INVALID_ARG;
+    if (!dflash2_flags_supported(args->flags)) return KESTREL_ERR_INVALID_ARG;
+    const bool inputs_prevalidated = dflash2_inputs_prevalidated(args->flags);
     ViewRef q, k_cache, v_cache, out, positions;
     status = parse_required_view(context, args->q, &q);
     if (status != KESTREL_OK) return status;
@@ -134,11 +158,11 @@ KestrelStatus run_dflash2_attention(const KestrelContext* context,
     if (overlaps(out, q) || overlaps(out, k_cache) || overlaps(out, v_cache)) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (tokens > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
-        return KESTREL_ERR_OUT_OF_MEMORY;
-    }
-    std::vector<uint32_t> positions_host(static_cast<size_t>(tokens));
-    if (tokens > 0) {
+    if (tokens > 1 && !inputs_prevalidated) {
+        if (tokens > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+            return KESTREL_ERR_OUT_OF_MEMORY;
+        }
+        std::vector<uint32_t> positions_host(static_cast<size_t>(tokens));
         status = download_sync(stream, positions_host.data(), positions.data,
                                static_cast<size_t>(tokens) * sizeof(uint32_t));
         if (status != KESTREL_OK) return status;
@@ -206,16 +230,27 @@ KestrelStatus run_topk(const KestrelContext* context,
             return KESTREL_ERR_INVALID_ARG;
         }
     }
-    const uint64_t words = (vocab + 31u) / 32u;
-    if (words > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t)) {
-        return KESTREL_ERR_INVALID_ARG;
-    }
-    const uint64_t shared_bytes =
-        words * sizeof(uint32_t) +
-        static_cast<uint64_t>(2u * kTopkThreads) * sizeof(uint32_t);
-    if (shared_bytes >
-        device_max_dynamic_shared_bytes(context->device_index)) {
-        return KESTREL_ERR_UNSUPPORTED;
+    if (k <= kTopkRegWideMaxK) {
+        const uint64_t max_shared =
+            device_max_dynamic_shared_bytes(context->device_index);
+        const uint64_t slots =
+            (k == 1u) ? 1u : ((k <= kTopkRegMaxK) ? 16u : 32u);
+        const uint64_t threads =
+            (k <= kTopkRegMaxK) ? kTopkRegThreads : kTopkRegWideThreads;
+        const uint64_t shared_bytes =
+            (threads / 32u) * slots * sizeof(uint64_t);
+        if (shared_bytes > max_shared) return KESTREL_ERR_UNSUPPORTED;
+    } else {
+        const uint64_t max_shared =
+            device_max_dynamic_shared_bytes(context->device_index);
+        const uint64_t stride = k + (((k & 1u) == 0u) ? 1u : 0u);
+        uint64_t threads = kTopkMaxThreads;
+        uint64_t shared_bytes = topk_shared_requirement(threads, stride);
+        while (shared_bytes > max_shared && threads > 32u) {
+            threads >>= 1;
+            shared_bytes = topk_shared_requirement(threads, stride);
+        }
+        if (shared_bytes > max_shared) return KESTREL_ERR_UNSUPPORTED;
     }
     if (rows == 0) return KESTREL_OK;
     status = activate_context(context);
@@ -239,7 +274,8 @@ KestrelStatus run_dflash2_selector(const KestrelContext* context,
     if (args->struct_size < sizeof(KestrelDflash2SelectorArgs)) {
         return KESTREL_ERR_INVALID_ARG;
     }
-    if (args->flags != 0) return KESTREL_ERR_INVALID_ARG;
+    if (!dflash2_flags_supported(args->flags)) return KESTREL_ERR_INVALID_ARG;
+    const bool inputs_prevalidated = dflash2_inputs_prevalidated(args->flags);
     ViewRef hidden_proj, candidate_ids, unary_logits, out_proposals;
     OptionalView out_q_opt, uniforms_opt;
     status = parse_required_view(context, args->hidden_proj, &hidden_proj);
@@ -344,34 +380,37 @@ KestrelStatus run_dflash2_selector(const KestrelContext* context,
     if (rows > std::numeric_limits<size_t>::max() / sizeof(float)) {
         return KESTREL_ERR_OUT_OF_MEMORY;
     }
-    std::vector<uint32_t> candidates_host(
-        static_cast<size_t>(candidate_count));
-    status = download_async(stream, candidates_host.data(), candidate_ids.data,
-                            static_cast<size_t>(candidate_count) *
-                                sizeof(uint32_t));
-    if (status != KESTREL_OK) return status;
-    const bool read_uniforms =
-        uniforms_opt.has_value && args->temperature > 0.0f;
-    std::vector<float> uniforms_host;
-    if (read_uniforms) {
-        uniforms_host.resize(static_cast<size_t>(rows));
-        status = download_async(stream, uniforms_host.data(),
-                                uniforms_opt.view.data,
-                                static_cast<size_t>(rows) * sizeof(float));
+    if (!inputs_prevalidated) {
+        std::vector<uint32_t> candidates_host(
+            static_cast<size_t>(candidate_count));
+        status = download_async(stream, candidates_host.data(),
+                                candidate_ids.data,
+                                static_cast<size_t>(candidate_count) *
+                                    sizeof(uint32_t));
         if (status != KESTREL_OK) return status;
-    }
-    status = stream_synchronize(stream);
-    if (status != KESTREL_OK) return status;
-    for (uint32_t candidate : candidates_host) {
-        if (static_cast<uint64_t>(candidate) >= vocab) {
-            return KESTREL_ERR_INVALID_ARG;
+        const bool read_uniforms =
+            uniforms_opt.has_value && args->temperature > 0.0f;
+        std::vector<float> uniforms_host;
+        if (read_uniforms) {
+            uniforms_host.resize(static_cast<size_t>(rows));
+            status = download_async(stream, uniforms_host.data(),
+                                    uniforms_opt.view.data,
+                                    static_cast<size_t>(rows) * sizeof(float));
+            if (status != KESTREL_OK) return status;
         }
-    }
-    if (read_uniforms) {
-        for (float uniform : uniforms_host) {
-            if (!std::isfinite(uniform) || uniform < 0.0f ||
-                uniform >= 1.0f) {
+        status = stream_synchronize(stream);
+        if (status != KESTREL_OK) return status;
+        for (uint32_t candidate : candidates_host) {
+            if (static_cast<uint64_t>(candidate) >= vocab) {
                 return KESTREL_ERR_INVALID_ARG;
+            }
+        }
+        if (read_uniforms) {
+            for (float uniform : uniforms_host) {
+                if (!std::isfinite(uniform) || uniform < 0.0f ||
+                    uniform >= 1.0f) {
+                    return KESTREL_ERR_INVALID_ARG;
+                }
             }
         }
     }

@@ -15,6 +15,15 @@
 
 namespace kestrel_nvidia {
 
+/* Signal programmatic dependent launch completion to the next kernel in the
+ * stream. Only SM90+ targets export griddepcontrol; older targets compile the
+ * call away and the host dispatcher never enables PDL for them. */
+__device__ __forceinline__ void kestrel_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ float to_float(float value) { return value; }
 __device__ __forceinline__ float to_float(__half value) {
     return __half2float(value);
