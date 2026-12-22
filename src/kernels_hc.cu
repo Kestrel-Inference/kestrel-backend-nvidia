@@ -849,7 +849,7 @@ __global__ void hc_pre_down_inject_small_kernel(
             if (token < tokens) {
                 const T* src = input +
                     token * static_cast<uint64_t>(kChannel) +
-                    static_cast<uint64_t>(k0 + col0);
+                    static_cast<uint64_t>(k0) + static_cast<uint64_t>(col0);
                 float vals[16];
                 hc_load16_float(src, vals);
                 float gam[16];
@@ -1101,7 +1101,7 @@ __global__ void hc_pre_down_inject_mma_kernel(
             if (token < tokens) {
                 const int col0 = half_k * 16;
                 const T* src = input + token * static_cast<uint64_t>(kChannel) +
-                               static_cast<uint64_t>(k0 + col0);
+                               static_cast<uint64_t>(k0) + static_cast<uint64_t>(col0);
                 float vals[16];
                 hc_load16_float(src, vals);
                 float gam[16];
@@ -1862,9 +1862,11 @@ __device__ __forceinline__ void hc_cp_async_wait() {
 template <typename T>
 __device__ __forceinline__ float2 hc_to_float2_bits(uint32_t v) {
     if constexpr (std::is_same<T, __half>::value) {
-        __half2 h;
-        memcpy(&h, &v, 4);
-        return __half22float2(h);
+        const float lo = __half2float(
+            __ushort_as_half(static_cast<unsigned short>(v & 0xFFFFu)));
+        const float hi = __half2float(
+            __ushort_as_half(static_cast<unsigned short>(v >> 16)));
+        return make_float2(lo, hi);
     } else {
         const float lo = __uint_as_float((v & 0x0000FFFFu) << 16);
         const float hi = __uint_as_float(v & 0xFFFF0000u);
@@ -1875,11 +1877,13 @@ __device__ __forceinline__ float2 hc_to_float2_bits(uint32_t v) {
 template <typename T>
 __device__ __forceinline__ void hc_store_pair(T* dst, float a, float b) {
     if constexpr (std::is_same<T, __half>::value) {
-        __half2 v = __floats2half2_rn(a, b);
-        memcpy(dst, &v, 4);
+        const __half2 v = __floats2half2_rn(a, b);
+        dst[0] = __low2half(v);
+        dst[1] = __high2half(v);
     } else {
-        __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-        memcpy(dst, &v, 4);
+        const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+        dst[0] = __low2bfloat16(v);
+        dst[1] = __high2bfloat16(v);
     }
 }
 
@@ -2112,7 +2116,8 @@ __global__ void hc_pre_down_inject_fast2_kernel(
             if (tok < tokens) {
                 hc_cp_async_16(
                     dst, input + tok * 8192ull +
-                             static_cast<uint64_t>(k0 + kc * 8));
+                             static_cast<uint64_t>(k0) +
+                             static_cast<uint64_t>(kc) * 8u);
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
@@ -2577,7 +2582,8 @@ __global__ void __launch_bounds__(256, 2) hc_pre_down_inject_fast3_kernel(
             const T* src = input +
                            (ok ? (t0 + static_cast<uint64_t>(row)) * 8192ull
                                : 0ull) +
-                           static_cast<uint64_t>(kt * HC_PREF_BK + ch * 8);
+                           static_cast<uint64_t>(kt) * HC_PREF_BK +
+                               static_cast<uint64_t>(ch) * 8u;
             hc_pref_cp16(As + st * HC_PREF_BM * HC_PREF_BK +
                              hc_pref_swz(row, ch),
                          src, ok);
@@ -2628,7 +2634,9 @@ __global__ void __launch_bounds__(256, 2) hc_pre_down_inject_fast3_kernel(
                         : 0.0f;
         }
         const uint4 gr = *reinterpret_cast<const uint4*>(
-            norm_weight + static_cast<uint64_t>(kt * HC_PREF_BK + ach * 8));
+            norm_weight +
+            static_cast<uint64_t>(kt) * HC_PREF_BK +
+            static_cast<uint64_t>(ach) * 8u);
         const float2 g0 = hc_to_float2_bits<T>(gr.x);
         const float2 g1 = hc_to_float2_bits<T>(gr.y);
         const float2 g2 = hc_to_float2_bits<T>(gr.z);
@@ -2909,7 +2917,7 @@ __global__ void __launch_bounds__(256, 2) hc_pre_up_mix_fast3_kernel(
                                  static_cast<uint64_t>(dbase),
                              out0[0] * inv_hc, out0[1] * inv_hc);
             hc_store_pair<T>(mixed_out + t * 2048ull +
-                                 static_cast<uint64_t>(dbase + 8),
+                                 static_cast<uint64_t>(dbase) + 8u,
                              out1[0] * inv_hc, out1[1] * inv_hc);
         }
 }

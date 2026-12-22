@@ -45,8 +45,12 @@ extern "C" {
 #define KESTREL_PLE_FLAG_SUPPORTED_MASK (KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
 
 #define KESTREL_QSA_INDEXER_FLAG_INTERLEAVED (1u << 0)
+/* State-only mode: update pooled/tail state without score top-k selection or
+ * selected_out writes. q and selected_out are still validated for shape/dtype
+ * but are not dereferenced. */
+#define KESTREL_QSA_INDEXER_FLAG_STATE_ONLY (1u << 3)
 #define KESTREL_QSA_INDEXER_FLAG_SUPPORTED_MASK \
-    (KESTREL_QSA_INDEXER_FLAG_INTERLEAVED | KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
+    (KESTREL_QSA_INDEXER_FLAG_INTERLEAVED | KESTREL_QSA_INDEXER_FLAG_STATE_ONLY | KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
 
 #define KESTREL_QSA_ATTENTION_FLAG_SUPPORTED_MASK \
     (KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED)
@@ -370,8 +374,10 @@ typedef struct KestrelPleEmbeddedArgs {
 
 /*
  * Qwen4 QSA sparse indexer. flags accepts bit 0
- * KESTREL_QSA_INDEXER_FLAG_INTERLEAVED (interleaved RoPE pairs) and bit 1
- * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED; other bits are rejected with
+ * KESTREL_QSA_INDEXER_FLAG_INTERLEAVED (interleaved RoPE pairs), bit 1
+ * KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED and bit 3
+ * KESTREL_QSA_INDEXER_FLAG_STATE_ONLY (update indexer state only, skip
+ * selection); other bits are rejected with
  * KESTREL_ERR_INVALID_ARG. With bit 1 the caller asserts:
  *   - every positions entry is < cos_sin_cache.shape[0] (max_positions);
  *   - seq_slots entries are < pooled_keys.shape[0] and distinct within the call;

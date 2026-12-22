@@ -148,6 +148,8 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
     }
     const bool inputs_prevalidated =
         (args->flags & KESTREL_QWEN4_FLAG_INPUTS_PREVALIDATED) != 0;
+    const bool state_only =
+        (args->flags & KESTREL_QSA_INDEXER_FLAG_STATE_ONLY) != 0;
     ViewRef q, k_raw, k_norm, positions, cache, seq_slots, seq_lens,
         query_lens, pooled, tail, tail_pos, selected;
     status = validate_common_views(context, args, &q, &k_raw, &k_norm,
@@ -274,10 +276,13 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
     }
     const size_t workspace_bytes =
         static_cast<size_t>(workspace_bytes_u64);
-    std::unique_lock<std::mutex> lock(stream->mutex);
+    std::unique_lock<std::mutex> lock;
     void* workspace = nullptr;
-    status = ensure_workspace_locked(stream, workspace_bytes, &workspace);
-    if (status != KESTREL_OK) return status;
+    if (!state_only) {
+        lock = std::unique_lock<std::mutex>(stream->mutex);
+        status = ensure_workspace_locked(stream, workspace_bytes, &workspace);
+        if (status != KESTREL_OK) return status;
+    }
     const int interleaved =
         (args->flags & KESTREL_QSA_INDEXER_FLAG_INTERLEAVED) != 0 ? 1 : 0;
     const bool fused_decode_prep =
@@ -329,6 +334,7 @@ KestrelStatus run_qsa_indexer(const KestrelContext* context,
             args->compress_ratio, stream->cuda_stream);
     }
     if (status != KESTREL_OK) return status;
+    if (state_only) return KESTREL_OK;
     return launch_qsa_indexer_select(
         q.data, pooled.data, reinterpret_cast<const uint32_t*>(seq_slots.data),
         reinterpret_cast<const uint32_t*>(seq_lens.data),

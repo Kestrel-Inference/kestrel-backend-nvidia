@@ -2022,10 +2022,7 @@ __device__ __forceinline__ unsigned smem_addr(const void* p) {
     return (unsigned)__cvta_generic_to_shared(p);
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-    uint32_t out;
-    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    memcpy(&out, &v, 4);
-    return out;
+    return bf16x2_pack_bits(__floats2bfloat162_rn(lo, hi));
 }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1,
                                         unsigned a) {
@@ -2167,7 +2164,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
     extern __shared__ __align__(16) unsigned char smem_raw[];
     ProtoShared& sm = *reinterpret_cast<ProtoShared*>(smem_raw);
     T* s_raw = reinterpret_cast<T*>(smem_raw + sizeof(ProtoShared));
-    T* s_z = s_raw + static_cast<size_t>(CK * 3 * S);
+    T* s_z = s_raw + static_cast<size_t>(CK) * 3u * S;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2419,8 +2416,8 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
             const __nv_bfloat162 p23 = __floats2bfloat162_rn(
                 packed.z * scale, packed.w * scale);
             uint2 out2;
-            memcpy(&out2.x, &p01, 4);
-            memcpy(&out2.y, &p23, 4);
+            out2.x = bf16x2_pack_bits(p01);
+            out2.y = bf16x2_pack_bits(p23);
             *reinterpret_cast<uint2*>(dst) = out2;
         }
         __syncthreads();

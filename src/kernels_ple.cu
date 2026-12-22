@@ -481,7 +481,7 @@ __global__ void ple_key_value_mma_kernel(
             const uint64_t grow = n0 + static_cast<uint64_t>(tid);
             __half* dst = &s_w[tid][0];
             const bool is_value = grow >= static_cast<uint64_t>(kChannel);
-            if (grow < static_cast<uint64_t>(kChannel + kHidden)) {
+            if (grow < static_cast<uint64_t>(kChannel) + static_cast<uint64_t>(kHidden)) {
                 const uint64_t wrow =
                     is_value ? (grow - static_cast<uint64_t>(kChannel))
                              : grow;
@@ -586,7 +586,7 @@ __global__ void ple_key_value_mma_kernel(
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             const uint64_t gcol = (c == 0) ? col0 : col1;
-            if (gcol >= static_cast<uint64_t>(kChannel + kHidden)) {
+            if (gcol >= static_cast<uint64_t>(kChannel) + static_cast<uint64_t>(kHidden)) {
                 continue;
             }
             const bool is_value = gcol >= static_cast<uint64_t>(kChannel);
@@ -657,7 +657,7 @@ __global__ __launch_bounds__(256, 2) void ple_key_value_mma_wide_kernel(
             const uint64_t grow = n0 + static_cast<uint64_t>(tid);
             __half* dst = &s_w[tid][0];
             const bool is_value = grow >= static_cast<uint64_t>(kChannel);
-            if (grow < static_cast<uint64_t>(kChannel + kHidden)) {
+            if (grow < static_cast<uint64_t>(kChannel) + static_cast<uint64_t>(kHidden)) {
                 const uint64_t wrow =
                     is_value ? (grow - static_cast<uint64_t>(kChannel))
                              : grow;
@@ -774,7 +774,7 @@ __global__ __launch_bounds__(256, 2) void ple_key_value_mma_wide_kernel(
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const uint64_t gcol = (c == 0) ? col0 : col1;
-                if (gcol >= static_cast<uint64_t>(kChannel + kHidden)) {
+                if (gcol >= static_cast<uint64_t>(kChannel) + static_cast<uint64_t>(kHidden)) {
                     continue;
                 }
                 const bool is_value = gcol >= static_cast<uint64_t>(kChannel);
@@ -1063,7 +1063,7 @@ __global__ void ple_fast_conv_kernel(
         const T* st = conv_state + (slot * kChannel + ch) * kHistory;
 #pragma unroll
         for (int t = 0; t < 3; ++t) {
-            const uint64_t idx = static_cast<uint64_t>(t * 3);
+            const uint64_t idx = static_cast<uint64_t>(t) * 3u;
             if (idx + pos < kHistory) {
                 tap[t] = to_float(st[idx + pos]);
             } else {
@@ -1306,7 +1306,7 @@ __global__ void ple_key_value_small_kernel(
         raw_cur = raw_next;
         scale_cur = scale_next;
     }
-    const uint64_t tok0 = static_cast<uint64_t>(2 * pair);
+    const uint64_t tok0 = static_cast<uint64_t>(pair) * 2u;
     const uint64_t tok1 = tok0 + 1;
     const uint64_t row0 = row_base + static_cast<uint64_t>(group);
     const uint64_t row1 = row0 + 8;

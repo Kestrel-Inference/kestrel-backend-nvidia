@@ -28,10 +28,7 @@ __device__ __forceinline__ uint2 nvfp4_fragment(unsigned packed, float scale) {
     native_e2m1_quad(packed, q);
     const __nv_bfloat162 a = __floats2bfloat162_rn(q[0] * scale, q[1] * scale);
     const __nv_bfloat162 b = __floats2bfloat162_rn(q[2] * scale, q[3] * scale);
-    const __nv_bfloat162_raw lo = a;
-    const __nv_bfloat162_raw hi = b;
-    return make_uint2(lo.x | (static_cast<unsigned>(lo.y) << 16),
-                      hi.x | (static_cast<unsigned>(hi.y) << 16));
+    return make_uint2(bf16x2_pack_bits(a), bf16x2_pack_bits(b));
 }
 
 // Eight warps share 16 output channels and 8, 16 or 32 input rows. Permute K

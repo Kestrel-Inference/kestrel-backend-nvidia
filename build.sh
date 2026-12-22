@@ -106,6 +106,7 @@ SOURCES=(
   src/ops_ple.cpp
   src/ops_qsa.cpp
   src/ops_dflash2.cpp
+  src/ops_dflash2_fast.cpp
   src/ops_mistral5.cpp
   src/ops_glimmer.cpp
   src/ops_vision.cpp
@@ -122,6 +123,7 @@ SOURCES=(
   src/kernels_kv_int8.cu
   src/kernels_fp4.cu
   src/kernels_dflash2.cu
+  src/kernels_dflash2_fast.cu
   src/kernels_mistral5_wide.cu
   src/kernels_mistral5_gdp.cu
   src/kernels_mistral5_dsa.cu

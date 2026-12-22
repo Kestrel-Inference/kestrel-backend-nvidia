@@ -1207,14 +1207,18 @@ __global__ void gemm_quant_w4_mma_reg_kernel(
             if (col_valid && row < n) {
                 const uint64_t r_lo = row + group;
                 const uint64_t r_hi = r_lo + 8u;
-                q0 = *reinterpret_cast<const uint2*>(
-                    qdata + r_lo * row_bytes + byte_off);
-                q1 = *reinterpret_cast<const uint2*>(
-                    qdata + r_hi * row_bytes + byte_off);
-                const uint32_t b0 =
-                    scales[r_lo * groups + gidx];
-                const uint32_t b1 =
-                    scales[r_hi * groups + gidx];
+                uint32_t b0 = 0u;
+                uint32_t b1 = 0u;
+                if (r_lo < n) {
+                    q0 = *reinterpret_cast<const uint2*>(
+                        qdata + r_lo * row_bytes + byte_off);
+                    b0 = scales[r_lo * groups + gidx];
+                }
+                if (r_hi < n) {
+                    q1 = *reinterpret_cast<const uint2*>(
+                        qdata + r_hi * row_bytes + byte_off);
+                    b1 = scales[r_hi * groups + gidx];
+                }
                 scale_pair0 = b0 | (b0 << 16);
                 scale_pair1 = b1 | (b1 << 16);
             }
@@ -2393,6 +2397,87 @@ __global__ void gemm_quant_nvfp4_mma_small_kernel(
 #endif
 }
 
+
+/* Fixed-K small-M decode kernel (m in [1, 8], Warps=8) with the exact same
+ * per-output accumulation order and warp reduction tree as
+ * gemm_quant_nvfp4_mma_small_kernel<8>. Compile-time K and precomputed
+ * weight/scale/activation base pointers let the fully unrolled loop issue
+ * independent constant-offset loads without per-iteration 64-bit index math. */
+template <int K>
+__global__ void gemm_quant_nvfp4_mma_small_k_kernel(
+    const __nv_bfloat16* __restrict__ a, WeightDesc w,
+    __nv_bfloat16* __restrict__ out, uint64_t m, uint64_t n) {
+#if __CUDA_ARCH__ >= 800
+    kestrel_pdl_trigger();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned group = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const unsigned warp = threadIdx.x >> 5;
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 16;
+    const unsigned col0 = warp * 64 + pair * 16;
+    const uint64_t wbase = ((row + group) * K + col0) >> 4;
+    const uint2* wq0 = reinterpret_cast<const uint2*>(w.qdata) + wbase;
+    const uint2* wq1 = wq0 + K / 2;
+    const uint8_t* sc0 = reinterpret_cast<const uint8_t*>(w.scales) + wbase;
+    const uint8_t* sc1 = sc0 + K / 2;
+    const uint64_t token = group;
+    const bool has_tok = token < m;
+    const __nv_bfloat16* ap = a + (has_tok ? token * K : 0) + col0;
+    constexpr int ITERS = K / 512;
+    float d[4] = {};
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const uint2 q0 = wq0[it * 32];
+        const uint2 q1 = wq1[it * 32];
+        const float scale0 = native_decode_e4m3(sc0[it * 32]);
+        const float scale1 = native_decode_e4m3(sc1[it * 32]);
+        uint4 first = make_uint4(0, 0, 0, 0), last = make_uint4(0, 0, 0, 0);
+        if (has_tok) {
+            const uint4* ptr = reinterpret_cast<const uint4*>(ap + it * 512);
+            first = ptr[0];
+            last = ptr[1];
+        }
+        const uint2 act[4] = {
+            make_uint2(first.x, first.y), make_uint2(first.z, first.w),
+            make_uint2(last.x, last.y), make_uint2(last.z, last.w)};
+#pragma unroll
+        for (int slice = 0; slice < 4; ++slice) {
+            const unsigned shift = (slice & 1) * 16;
+            const uint2 low = nvfp4_fragment(
+                (slice < 2 ? q0.x : q0.y) >> shift, scale0);
+            const uint2 high = nvfp4_fragment(
+                (slice < 2 ? q1.x : q1.y) >> shift, scale1);
+            const uint2 x = act[slice];
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                : "r"(low.x), "r"(high.x), "r"(low.y), "r"(high.y),
+                  "r"(x.x), "r"(x.y));
+        }
+    }
+    __shared__ float scratch[8][4][32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) scratch[warp][j][lane] = d[j];
+    __syncthreads();
+    for (unsigned j = warp; j < 4u; j += 8u) {
+        const uint64_t token2 = pair * 2 + (j & 1);
+        if (token2 < m) {
+            const uint64_t channel = row + group + (j >= 2 ? 8 : 0);
+            if (channel < n) {
+                float sums[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    sums[i] = scratch[2 * i][j][lane] +
+                              scratch[2 * i + 1][j][lane];
+                const float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+                out[token2 * n + channel] =
+                    __float2bfloat16_rn(sum * w.global_scale);
+            }
+        }
+    }
+#endif
+}
+
 /* Row-tiled variant of nvfp4_mma for small decode batches (m in [9, 16]).
  * Each block covers RowTiles*16 output channels for Tiles*8 tokens, reusing
  * the activation fragments across RowTiles channel tiles to cut L2 traffic
@@ -2536,7 +2621,9 @@ KestrelStatus launch_gemm_quantized_typed(const WeightDesc& weight,
                         static_cast<const __nv_bfloat16*>(a), weight,
                         static_cast<__nv_bfloat16*>(c), m, n, k));
                 }
-                if ((n % 16) == 0 &&
+                if (((n % 16) == 0 ||
+                     (weight.kind == KESTREL_QUANT_BLOCK_SCALED &&
+                      (k % 64) == 0)) &&
                     (reinterpret_cast<uintptr_t>(weight.qdata) & 7u) == 0 &&
                     (reinterpret_cast<uintptr_t>(a) & 15u) == 0) {
                     const uint64_t rows = (m <= 8) ? 8u : 16u;
@@ -3926,6 +4013,24 @@ KestrelStatus launch_gemm_quantized(const WeightDesc& weight,
                                            weight.qdata, weight.scales);
                     if (m <= 8) {
                         const dim3 grid(static_cast<unsigned>(n / 16), 1);
+                        if (k == 512) {
+                            return pdl_launch_status(pdl_launch_kernel(
+                                use_pdl, grid, dim3(256), 0, stream,
+                                gemm_quant_nvfp4_mma_small_k_kernel<512>, input,
+                                weight, output, m, n));
+                        }
+                        if (k == 2048) {
+                            return pdl_launch_status(pdl_launch_kernel(
+                                use_pdl, grid, dim3(256), 0, stream,
+                                gemm_quant_nvfp4_mma_small_k_kernel<2048>, input,
+                                weight, output, m, n));
+                        }
+                        if (k == 4096) {
+                            return pdl_launch_status(pdl_launch_kernel(
+                                use_pdl, grid, dim3(256), 0, stream,
+                                gemm_quant_nvfp4_mma_small_k_kernel<4096>, input,
+                                weight, output, m, n));
+                        }
                         return pdl_launch_status(pdl_launch_kernel(
                             use_pdl, grid, dim3(256), 0, stream,
                             gemm_quant_nvfp4_mma_small_kernel<8>, input,

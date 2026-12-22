@@ -718,6 +718,112 @@ __global__ void argmax_kernel(const T* __restrict__ logits,
     }
 }
 
+
+constexpr int kDenseM8NCols = 16;
+constexpr int kDenseM8Rows = 8;
+constexpr int kDenseM8BlockK = 128;
+constexpr int kDenseM8Pad = 1;
+constexpr int kDenseM8Threads = 128;
+
+/* Small-M/small-N dense GEMM for latency-bound context-head scoring:
+ * out[m, n] = sum_k a[m, k] * weight[n, k] with FP32 accumulation in
+ * increasing k order, matching gemm_tiled_kernel bit-for-bit. One 128-thread
+ * block owns up to 8 rows x 16 output columns and walks K in 128-wide tiles;
+ * weight uses float4 loads and input uses 16-byte vector loads. */
+template <typename T>
+__global__ __launch_bounds__(kDenseM8Threads) void gemm_dense_m8_smalln_kernel(
+    const T* __restrict__ a,
+    const float* __restrict__ weight,
+    T* __restrict__ out,
+    uint64_t m,
+    uint64_t n,
+    uint64_t k) {
+    __shared__ __align__(16) float w_s[kDenseM8NCols][kDenseM8BlockK + kDenseM8Pad];
+    __shared__ __align__(16) float a_s[kDenseM8Rows][kDenseM8BlockK + kDenseM8Pad];
+    const unsigned tid = threadIdx.x;
+    const uint64_t n0 = static_cast<uint64_t>(blockIdx.x) * kDenseM8NCols;
+    const bool w_vec =
+        ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u) && ((k & 3u) == 0u);
+    const bool a_vec =
+        ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u) && ((k & 7u) == 0u);
+    const unsigned col_local = tid & 15u;
+    const unsigned row_local = tid >> 4u;
+    const uint64_t gcol = n0 + col_local;
+    const bool active = row_local < m && gcol < n;
+    float acc = 0.0f;
+    for (uint64_t k0 = 0; k0 < k; k0 += kDenseM8BlockK) {
+        for (unsigned task = tid;
+             task < static_cast<unsigned>(kDenseM8NCols * (kDenseM8BlockK / 4));
+             task += kDenseM8Threads) {
+            const unsigned c = task >> 5u;
+            const unsigned kk = (task & 31u) << 2u;
+            const uint64_t gc = n0 + c;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (gc < n) {
+                const float* row = weight + gc * k;
+                const uint64_t gk = k0 + kk;
+                if (w_vec && gk + 4u <= k) {
+                    const float4 packed =
+                        *reinterpret_cast<const float4*>(row + gk);
+                    v0 = packed.x;
+                    v1 = packed.y;
+                    v2 = packed.z;
+                    v3 = packed.w;
+                } else {
+                    if (gk < k) v0 = row[gk];
+                    if (gk + 1u < k) v1 = row[gk + 1u];
+                    if (gk + 2u < k) v2 = row[gk + 2u];
+                    if (gk + 3u < k) v3 = row[gk + 3u];
+                }
+            }
+            w_s[c][kk] = v0;
+            w_s[c][kk + 1u] = v1;
+            w_s[c][kk + 2u] = v2;
+            w_s[c][kk + 3u] = v3;
+        }
+        {
+            const unsigned r = tid >> 4u;
+            const unsigned kk = (tid & 15u) << 3u;
+            const uint64_t gk = k0 + kk;
+            if (r < m && gk < k) {
+                const T* row = a + static_cast<uint64_t>(r) * k + gk;
+                float vals[8] = {0.0f, 0.0f, 0.0f, 0.0f,
+                                 0.0f, 0.0f, 0.0f, 0.0f};
+                if (a_vec && gk + 8u <= k) {
+                    const uint4 packed = *reinterpret_cast<const uint4*>(row);
+                    alignas(16) T tmp[8];
+                    memcpy(tmp, &packed, sizeof(tmp));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) vals[i] = to_float(tmp[i]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (gk + static_cast<unsigned>(i) < k) {
+                            vals[i] = to_float(row[i]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) a_s[r][kk + i] = vals[i];
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) a_s[r][kk + i] = 0.0f;
+            }
+        }
+        __syncthreads();
+        if (active) {
+#pragma unroll 8
+            for (int kk = 0; kk < kDenseM8BlockK; ++kk) {
+                acc = fmaf(a_s[row_local][kk], w_s[col_local][kk], acc);
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        store_float(out + static_cast<uint64_t>(row_local) * n + gcol, acc);
+    }
+}
+
 GemmTileShape choose_gemm_dense_tile(uint64_t m,
                                      uint64_t n,
                                      uint64_t k) {
@@ -1436,6 +1542,17 @@ KestrelStatus launch_gemm(const void* a,
                          cudaStream_t stream) {
     if (m == 0 || n == 0) {
         return KESTREL_OK;
+    }
+    if (dtype == KESTREL_DTYPE_BF16 && m >= 2 && m <= 8 &&
+        n <= 1024 && k >= 128 && alpha == 1.0f && beta == 0.0f &&
+        has_bias == 0) {
+        const unsigned blocks =
+            static_cast<unsigned>((n + kDenseM8NCols - 1) / kDenseM8NCols);
+        gemm_dense_m8_smalln_kernel<__nv_bfloat16>
+            <<<blocks, kDenseM8Threads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a), weight,
+                static_cast<__nv_bfloat16*>(c), m, n, k);
+        return check_kernel_launch();
     }
     if (m == 1) {
         const unsigned blocks = static_cast<unsigned>(

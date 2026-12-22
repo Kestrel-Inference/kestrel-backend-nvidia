@@ -2,6 +2,7 @@
 #define KESTREL_NVIDIA_API_FUNCTIONS_H
 
 #include "kestrel_dflash2_ext_v1.h"
+#include "kestrel_dflash2_fast_ext_v1.h"
 #include "kestrel_glimmer_ext_v1.h"
 #include "kestrel_mistral5_ext_v1.h"
 #include "kestrel_qwen4_ext_v1.h"
@@ -151,6 +152,14 @@ KestrelStatus api_dflash2_selector(
     KestrelContext* context,
     KestrelStream* stream,
     const KestrelDflash2SelectorArgs* args);
+KestrelStatus api_dflash2_table_gemm(
+    KestrelContext* context,
+    KestrelStream* stream,
+    const KestrelDflash2TableGemmArgs* args);
+KestrelStatus api_dflash2_topk_merge(
+    KestrelContext* context,
+    KestrelStream* stream,
+    const KestrelDflash2TopkMergeArgs* args);
 KestrelStatus api_wide_read(KestrelContext* context,
                            KestrelStream* stream,
                            const KestrelMistral5WideReadArgs* args);

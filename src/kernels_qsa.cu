@@ -5732,7 +5732,7 @@ KestrelStatus launch_qsa_indexer_select(
         if (vec <= 1) {
             return 0;
         }
-        if (head_dim != static_cast<uint64_t>(32 * vec)) {
+        if (head_dim != static_cast<uint64_t>(32) * static_cast<uint64_t>(vec)) {
             return 0;
         }
         if (!(num_heads == 1 || num_heads == 2 || num_heads == 4 ||

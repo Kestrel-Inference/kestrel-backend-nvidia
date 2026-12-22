@@ -2761,32 +2761,22 @@ __device__ __forceinline__ void moe_store_f32x8(T* dst, const float a[8]) {
         const __nv_bfloat162 b1 = __floats2bfloat162_rn(a[2], a[3]);
         const __nv_bfloat162 b2 = __floats2bfloat162_rn(a[4], a[5]);
         const __nv_bfloat162 b3 = __floats2bfloat162_rn(a[6], a[7]);
-        const __nv_bfloat162_raw r0 = b0, r1 = b1, r2 = b2, r3 = b3;
         uint4 out;
-        out.x = static_cast<uint32_t>(r0.x) |
-                (static_cast<uint32_t>(r0.y) << 16);
-        out.y = static_cast<uint32_t>(r1.x) |
-                (static_cast<uint32_t>(r1.y) << 16);
-        out.z = static_cast<uint32_t>(r2.x) |
-                (static_cast<uint32_t>(r2.y) << 16);
-        out.w = static_cast<uint32_t>(r3.x) |
-                (static_cast<uint32_t>(r3.y) << 16);
+        out.x = bf16x2_pack_bits(b0);
+        out.y = bf16x2_pack_bits(b1);
+        out.z = bf16x2_pack_bits(b2);
+        out.w = bf16x2_pack_bits(b3);
         *reinterpret_cast<uint4*>(dst) = out;
     } else if constexpr (std::is_same_v<T, __half>) {
         const __half2 b0 = __floats2half2_rn(a[0], a[1]);
         const __half2 b1 = __floats2half2_rn(a[2], a[3]);
         const __half2 b2 = __floats2half2_rn(a[4], a[5]);
         const __half2 b3 = __floats2half2_rn(a[6], a[7]);
-        const __half2_raw r0 = b0, r1 = b1, r2 = b2, r3 = b3;
         uint4 out;
-        out.x = static_cast<uint32_t>(r0.x) |
-                (static_cast<uint32_t>(r0.y) << 16);
-        out.y = static_cast<uint32_t>(r1.x) |
-                (static_cast<uint32_t>(r1.y) << 16);
-        out.z = static_cast<uint32_t>(r2.x) |
-                (static_cast<uint32_t>(r2.y) << 16);
-        out.w = static_cast<uint32_t>(r3.x) |
-                (static_cast<uint32_t>(r3.y) << 16);
+        out.x = half2_pack_bits(b0);
+        out.y = half2_pack_bits(b1);
+        out.z = half2_pack_bits(b2);
+        out.w = half2_pack_bits(b3);
         *reinterpret_cast<uint4*>(dst) = out;
     } else {
 #pragma unroll
@@ -2920,17 +2910,11 @@ __global__ void moe_cached_reduce_half_kernel(
                 if constexpr (std::is_same_v<T, __nv_bfloat16>) {
                     const __nv_bfloat162 bv =
                         __floats2bfloat162_rn(acc0, acc1);
-                    const __nv_bfloat162_raw br = bv;
-                    const uint32_t bits =
-                        static_cast<uint32_t>(br.x) |
-                        (static_cast<uint32_t>(br.y) << 16);
+                    const uint32_t bits = bf16x2_pack_bits(bv);
                     *reinterpret_cast<uint32_t*>(out + out_index) = bits;
                 } else if constexpr (std::is_same_v<T, __half>) {
                     const __half2 hv2 = __floats2half2_rn(acc0, acc1);
-                    const __half2_raw hr = hv2;
-                    const uint32_t bits =
-                        static_cast<uint32_t>(hr.x) |
-                        (static_cast<uint32_t>(hr.y) << 16);
+                    const uint32_t bits = half2_pack_bits(hv2);
                     *reinterpret_cast<uint32_t*>(out + out_index) = bits;
                 } else {
                     out[out_index] = static_cast<T>(acc0);
@@ -3327,11 +3311,7 @@ __device__ __forceinline__ uint2 pack_bf16x4(float a, float b, float c,
                                              float d) {
     const __nv_bfloat162 lo = __floats2bfloat162_rn(a, b);
     const __nv_bfloat162 hi = __floats2bfloat162_rn(c, d);
-    const __nv_bfloat162_raw l = lo;
-    const __nv_bfloat162_raw h = hi;
-    return make_uint2(
-        l.x | (static_cast<unsigned>(l.y) << 16),
-        h.x | (static_cast<unsigned>(h.y) << 16));
+    return make_uint2(bf16x2_pack_bits(lo), bf16x2_pack_bits(hi));
 }
 
 __device__ __forceinline__ void mma_bf16_m16n8k16(float d[4], uint2 low,
@@ -3650,10 +3630,7 @@ __device__ __forceinline__ uint2 moe_int4_bf16_fragment(uint32_t packed,
     const float q3 = static_cast<float>(static_cast<int>(n3 ^ 8u) - 8) * scale;
     const __nv_bfloat162 lo = __floats2bfloat162_rn(q0, q1);
     const __nv_bfloat162 hi = __floats2bfloat162_rn(q2, q3);
-    const __nv_bfloat162_raw l = lo;
-    const __nv_bfloat162_raw h = hi;
-    return make_uint2(l.x | (static_cast<unsigned>(l.y) << 16),
-                      h.x | (static_cast<unsigned>(h.y) << 16));
+    return make_uint2(bf16x2_pack_bits(lo), bf16x2_pack_bits(hi));
 }
 
 template <bool kNvfp4>
@@ -3684,18 +3661,15 @@ struct MoeFragPair {
 __device__ __forceinline__ uint2 bf16x2_pair_bits(float a, float b,
                                                   uint2* out_lo) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
-    const __nv_bfloat162_raw r = h;
     if (out_lo != nullptr) {
-        const __nv_bfloat162_raw hr = h;
-        const __nv_bfloat16 ha = __ushort_as_bfloat16(hr.x);
-        const __nv_bfloat16 hb = __ushort_as_bfloat16(hr.y);
+        const __nv_bfloat16 ha = __low2bfloat16(h);
+        const __nv_bfloat16 hb = __high2bfloat16(h);
         const __nv_bfloat162 l =
             __floats2bfloat162_rn(a - __bfloat162float(ha),
                                   b - __bfloat162float(hb));
-        const __nv_bfloat162_raw lr = l;
-        *out_lo = make_uint2(lr.x | (static_cast<unsigned>(lr.y) << 16), 0u);
+        *out_lo = make_uint2(bf16x2_pack_bits(l), 0u);
     }
-    return make_uint2(r.x | (static_cast<unsigned>(r.y) << 16), 0u);
+    return make_uint2(bf16x2_pack_bits(h), 0u);
 }
 
 __device__ __forceinline__ uint2 moe_nvfp4_fragment_fast(uint32_t packed,
@@ -3712,10 +3686,7 @@ __device__ __forceinline__ uint2 moe_nvfp4_fragment_fast(uint32_t packed,
         __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
     const __nv_bfloat162 p1 =
         __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
-    const __nv_bfloat162_raw ra = p0;
-    const __nv_bfloat162_raw rb = p1;
-    return make_uint2(ra.x | (static_cast<unsigned>(ra.y) << 16),
-                      rb.x | (static_cast<unsigned>(rb.y) << 16));
+    return make_uint2(bf16x2_pack_bits(p0), bf16x2_pack_bits(p1));
 #else
     return nvfp4_fragment(packed, scale);
 #endif
@@ -3734,9 +3705,7 @@ __device__ __forceinline__ uint32_t moe_e4m3_to_bf16x2(uint8_t byte) {
 #else
     const __nv_bfloat162 b = __float2bfloat162_rn(
         native_decode_e4m3(byte));
-    const __nv_bfloat162_raw r = b;
-    return static_cast<uint32_t>(r.x) |
-           (static_cast<uint32_t>(r.y) << 16);
+    return bf16x2_pack_bits(b);
 #endif
 }
 
@@ -3755,10 +3724,7 @@ __device__ __forceinline__ uint2 moe_nvfp4_fragment_bf(
         __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
     const __nv_bfloat162 p1 =
         __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
-    const __nv_bfloat162_raw ra = p0;
-    const __nv_bfloat162_raw rb = p1;
-    return make_uint2(ra.x | (static_cast<unsigned>(ra.y) << 16),
-                      rb.x | (static_cast<unsigned>(rb.y) << 16));
+    return make_uint2(bf16x2_pack_bits(p0), bf16x2_pack_bits(p1));
 #else
     const __nv_bfloat162 sb =
         *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);

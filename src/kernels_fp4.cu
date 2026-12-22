@@ -265,11 +265,11 @@ void fp4_quantize_kernel(const T* __restrict__ input,
                 const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const __nv_bfloat162 h2 =
-                        *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
-                    const float2 f2 = __bfloat1622float2(h2);
-                    v[i * 2] = fp4_finite_or_zero(f2.x);
-                    v[i * 2 + 1] = fp4_finite_or_zero(f2.y);
+                    const uint32_t word = w[i];
+                    const float lo = __uint_as_float(word << 16);
+                    const float hi = __uint_as_float(word & 0xFFFF0000u);
+                    v[i * 2] = fp4_finite_or_zero(lo);
+                    v[i * 2 + 1] = fp4_finite_or_zero(hi);
                 }
             } else if constexpr (std::is_same_v<T, __half>) {
                 const uint4 raw =
@@ -2349,10 +2349,7 @@ __device__ __forceinline__ void fp4_run_k_loop_down128(
 }
 
 __device__ __forceinline__ uint32_t fp4_pack_half2_bits(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    const __half2_raw r = h;
-    return static_cast<uint32_t>(r.x) |
-           (static_cast<uint32_t>(r.y) << 16);
+    return half2_pack_bits(__floats2half2_rn(lo, hi));
 }
 
 template <typename OutT>

@@ -3,6 +3,7 @@
 #endif
 
 #include "api_functions.h"
+#include "kestrel_dflash2_fast_ext_v1.h"
 #include "kestrel_glimmer_ext_v1.h"
 #include "kestrel_mistral5_ext_v1.h"
 #include "kestrel_qwen4_moe_ext_v1.h"
@@ -62,6 +63,13 @@ static_assert(sizeof(KestrelQwen4QsaExtensionV1) ==
               "KestrelQwen4QsaExtensionV1 layout mismatch");
 static_assert(sizeof(KestrelDflash2ExtensionV1) == KESTREL_DFLASH2_EXT_V1_SIZE,
               "KestrelDflash2ExtensionV1 layout mismatch");
+static_assert(sizeof(KestrelDflash2FastExtensionV1) ==
+                  KESTREL_DFLASH2_FAST_EXT_V1_SIZE,
+              "KestrelDflash2FastExtensionV1 layout mismatch");
+static_assert(sizeof(KestrelDflash2TableGemmArgs) == 408,
+              "KestrelDflash2TableGemmArgs layout mismatch");
+static_assert(sizeof(KestrelDflash2TopkMergeArgs) == 1048,
+              "KestrelDflash2TopkMergeArgs layout mismatch");
 static_assert(sizeof(KestrelMistral5ExtensionV1) ==
                   KESTREL_MISTRAL5_EXT_V1_SIZE,
               "KestrelMistral5ExtensionV1 layout mismatch");
@@ -254,6 +262,13 @@ const KestrelDflash2ExtensionV1 kDflash2Extension = {
     &api_dflash2_selector,
 };
 
+const KestrelDflash2FastExtensionV1 kDflash2FastExtension = {
+    static_cast<uint32_t>(sizeof(KestrelDflash2FastExtensionV1)),
+    KESTREL_DFLASH2_FAST_EXT_VERSION,
+    &api_dflash2_table_gemm,
+    &api_dflash2_topk_merge,
+};
+
 const KestrelMistral5ExtensionV1 kMistral5Extension = {
     static_cast<uint32_t>(sizeof(KestrelMistral5ExtensionV1)),
     KESTREL_MISTRAL5_EXT_VERSION,
@@ -396,6 +411,12 @@ KestrelStatus api_query_extension(KestrelPlugin* plugin,
             info.version = KESTREL_DFLASH2_EXT_VERSION;
             info.vtable = &kDflash2Extension;
             info.vtable_size = static_cast<uint32_t>(sizeof(kDflash2Extension));
+        } else if (std::strcmp(name, KESTREL_DFLASH2_FAST_EXT_NAME) == 0 &&
+                   want_version == KESTREL_DFLASH2_FAST_EXT_VERSION) {
+            info.version = KESTREL_DFLASH2_FAST_EXT_VERSION;
+            info.vtable = &kDflash2FastExtension;
+            info.vtable_size =
+                static_cast<uint32_t>(sizeof(kDflash2FastExtension));
         } else if (std::strcmp(name, KESTREL_MISTRAL5_EXT_NAME) == 0 &&
                    want_version == KESTREL_MISTRAL5_EXT_VERSION) {
             info.version = KESTREL_MISTRAL5_EXT_VERSION;

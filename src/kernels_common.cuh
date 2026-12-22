@@ -61,6 +61,22 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
 }
 
+__device__ __forceinline__ uint32_t bf16x2_pack_bits(__nv_bfloat162 v) {
+    const uint32_t lo =
+        static_cast<uint32_t>(__bfloat16_as_ushort(__low2bfloat16(v)));
+    const uint32_t hi =
+        static_cast<uint32_t>(__bfloat16_as_ushort(__high2bfloat16(v)));
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ uint32_t half2_pack_bits(__half2 v) {
+    const uint32_t lo =
+        static_cast<uint32_t>(__half_as_ushort(__low2half(v)));
+    const uint32_t hi =
+        static_cast<uint32_t>(__half_as_ushort(__high2half(v)));
+    return lo | (hi << 16);
+}
+
 __device__ __forceinline__ float int4_nibble_to_f32(uint32_t nibble) {
     const int32_t value =
         static_cast<int32_t>((nibble & 0x0Fu) ^ 8u) - 8;
