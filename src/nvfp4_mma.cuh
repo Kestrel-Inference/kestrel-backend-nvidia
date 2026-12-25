@@ -31,6 +31,47 @@ __device__ __forceinline__ uint2 nvfp4_fragment(unsigned packed, float scale) {
     return make_uint2(bf16x2_pack_bits(a), bf16x2_pack_bits(b));
 }
 
+__device__ __forceinline__ uint32_t nvfp4_e4m3_to_bf16x2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t out = 0u;
+    const uint32_t packed = static_cast<uint32_t>(byte) |
+                            (static_cast<uint32_t>(byte) << 8);
+    asm("{ .reg .b16 h; cvt.u16.u32 h, %1; cvt.rn.bf16x2.e4m3x2 %0, h; }"
+        : "=r"(out)
+        : "r"(packed));
+    return out;
+#else
+    const __nv_bfloat162 b =
+        __float2bfloat162_rn(native_decode_e4m3(byte));
+    return bf16x2_pack_bits(b);
+#endif
+}
+
+__device__ __forceinline__ uint2 nvfp4_fragment_bf(unsigned packed,
+                                                    uint32_t scale_bf16x2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t h0 = 0u, h1 = 0u;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2;\n"
+        "  cvt.rn.bf16x2.e2m1x2 %0, b0; cvt.rn.bf16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1)
+        : "r"(packed));
+    const __nv_bfloat162 hs =
+        *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);
+    const __nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
+    const __nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                      *reinterpret_cast<const uint32_t*>(&p1));
+#else
+    const __nv_bfloat162 sb =
+        *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);
+    return nvfp4_fragment(packed, __bfloat162float(__low2bfloat16(sb)));
+#endif
+}
+
 // Eight warps share 16 output channels and 8, 16 or 32 input rows. Permute K
 // identically in both operands so each lane can load one scale group.
 template <int Tiles>
@@ -51,8 +92,8 @@ __global__ void nvfp4_mma(const __nv_bfloat16* __restrict__ a, WeightDesc w,
         const uint64_t index = ((row + group) * k + col) >> 4;
         const uint2 q0 = reinterpret_cast<const uint2*>(w.qdata)[index];
         const uint2 q1 = reinterpret_cast<const uint2*>(w.qdata)[index + k / 2];
-        const float scale0 = native_decode_e4m3(scales[index]);
-        const float scale1 = native_decode_e4m3(scales[index + k / 2]);
+        const uint32_t scale0 = nvfp4_e4m3_to_bf16x2(scales[index]);
+        const uint32_t scale1 = nvfp4_e4m3_to_bf16x2(scales[index + k / 2]);
         uint2 activations[Tiles][4];
 #pragma unroll
         for (int t = 0; t < Tiles; ++t) {
@@ -69,8 +110,8 @@ __global__ void nvfp4_mma(const __nv_bfloat16* __restrict__ a, WeightDesc w,
 #pragma unroll
         for (int slice = 0; slice < 4; ++slice) {
             const unsigned shift = (slice & 1) * 16;
-            const uint2 low = nvfp4_fragment((slice < 2 ? q0.x : q0.y) >> shift, scale0);
-            const uint2 high = nvfp4_fragment((slice < 2 ? q1.x : q1.y) >> shift, scale1);
+            const uint2 low = nvfp4_fragment_bf((slice < 2 ? q0.x : q0.y) >> shift, scale0);
+            const uint2 high = nvfp4_fragment_bf((slice < 2 ? q1.x : q1.y) >> shift, scale1);
 #pragma unroll
             for (int t = 0; t < Tiles; ++t) {
                 const uint2 x = activations[t][slice];

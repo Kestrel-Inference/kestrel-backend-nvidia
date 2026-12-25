@@ -3184,6 +3184,67 @@ __global__ void hc_pre_norm_half_small_kernel(
         make_uint4(pairs[12], pairs[13], pairs[14], pairs[15]);
 }
 
+template <typename T>
+__global__ void hc_pre_norm_stream_small_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ norm_weight,
+    __half* __restrict__ norm_half,
+    uint64_t tokens,
+    float eps) {
+    const uint64_t token = static_cast<uint64_t>(blockIdx.x);
+    const uint64_t stream = static_cast<uint64_t>(blockIdx.y);
+    if (token >= tokens) {
+        return;
+    }
+    constexpr uint64_t kChannel = 8192;
+    constexpr uint64_t kHidden = 2048;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float s_sum[2];
+    const uint64_t ch0 = stream * kHidden + static_cast<uint64_t>(tid) * 32ull;
+    float vals[32];
+    hc_load16_float(input + token * kChannel + ch0, vals);
+    hc_load16_float(input + token * kChannel + ch0 + 16, vals + 16);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        sum = fmaf(vals[i], vals[i], sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        s_sum[warp] = sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const double total =
+            static_cast<double>(s_sum[0]) + static_cast<double>(s_sum[1]);
+        s_sum[0] = static_cast<float>(
+            1.0 / sqrt(total / static_cast<double>(kHidden) +
+                       static_cast<double>(eps)));
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+    float gam[32];
+    hc_load16_float(norm_weight + ch0, gam);
+    hc_load16_float(norm_weight + ch0 + 16, gam + 16);
+    uint32_t pairs[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        pairs[i] = hc_pack_f16x2((vals[2 * i] * inv) * gam[2 * i],
+                                 (vals[2 * i + 1] * inv) * gam[2 * i + 1]);
+    }
+    __half* dst = norm_half + token * kChannel + ch0;
+    *reinterpret_cast<uint4*>(dst) =
+        make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    *reinterpret_cast<uint4*>(dst + 8) =
+        make_uint4(pairs[4], pairs[5], pairs[6], pairs[7]);
+    *reinterpret_cast<uint4*>(dst + 16) =
+        make_uint4(pairs[8], pairs[9], pairs[10], pairs[11]);
+    *reinterpret_cast<uint4*>(dst + 24) =
+        make_uint4(pairs[12], pairs[13], pairs[14], pairs[15]);
+}
+
 template <typename T, int QMode, int kWarps>
 __global__ void hc_pre_down_inject_small_transposed_kernel(
     const __half* __restrict__ norm_half,
@@ -3828,6 +3889,130 @@ __global__ void hc_pre_up_mix_direct_kernel(
     }
 }
 
+template <typename T>
+__global__ void hc_pre_up_mix_fused_kernel(
+    const float* __restrict__ part_low,
+    const float* __restrict__ part_inj,
+    WeightDesc up_weight,
+    const __half* __restrict__ norm_half,
+    T* __restrict__ mixed_out,
+    T* __restrict__ inject_out,
+    int has_inject,
+    uint64_t tokens) {
+    constexpr int kHidden = 2048, kLowrank = 256, kDimTile = 16, kSteps = 8;
+    constexpr int kSplit = 4;
+    __shared__ __align__(16) __half s_low[8][264];
+    __shared__ float s_up[4][16][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, pair = lane & 3;
+    const uint64_t d0 = (uint64_t)blockIdx.x * kDimTile;
+    if (blockIdx.x == 0 && has_inject != 0 && inject_out != nullptr &&
+        tid < static_cast<int>(tokens * 4ull)) {
+        const int tok = tid >> 2, stream = tid & 3;
+        float total = 0.f;
+#pragma unroll
+        for (int s = 0; s < kSplit; ++s) {
+            total += part_inj[((uint64_t)s * tokens + (uint64_t)tok) * 4ull +
+                              (uint64_t)stream];
+        }
+        store_float(inject_out + (uint64_t)tok * 4ull + (uint64_t)stream,
+                    2.0f * hc_fast_sigmoid((float)((double)total / 4.0)));
+    }
+    for (int idx = tid; idx < static_cast<int>(tokens * 64ull); idx += 128) {
+        const int tok = idx >> 6, c4 = idx & 63;
+        float vals[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint64_t c = (uint64_t)c4 * 4ull + (uint64_t)j;
+            float total = 0.f;
+#pragma unroll
+            for (int s = 0; s < kSplit; ++s) {
+                total +=
+                    part_low[((uint64_t)s * tokens + (uint64_t)tok) * 256ull +
+                             c];
+            }
+            vals[j] = hc_fast_silu((float)((double)total / 4.0));
+        }
+        *reinterpret_cast<uint2*>(&s_low[tok][c4 * 4]) =
+            make_uint2(hc_pack_f16x2(vals[0], vals[1]),
+                       hc_pack_f16x2(vals[2], vals[3]));
+    }
+    __syncthreads();
+    const bool b_valid = (uint64_t)group < tokens;
+    const uint64_t wrow0 = (uint64_t)warp * kHidden + d0 + (uint64_t)group;
+    const uint64_t wrow1 = wrow0 + 8;
+    const uint8_t* q0 = up_weight.qdata + wrow0 * (kLowrank / 2);
+    const uint8_t* q1 = up_weight.qdata + wrow1 * (kLowrank / 2);
+    const uint16_t* s0 = up_weight.scales + wrow0 * 8ull;
+    const uint16_t* s1 = up_weight.scales + wrow1 * 8ull;
+    const uint32_t bshift = (uint32_t)pair * 8u;
+    float sc0[8], sc1[8];
+    hc_unpack8_scales(*reinterpret_cast<const uint4*>(s0), sc0);
+    hc_unpack8_scales(*reinterpret_cast<const uint4*>(s1), sc1);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    uint4 c0 = *reinterpret_cast<const uint4*>(q0);
+    uint4 c1 = *reinterpret_cast<const uint4*>(q1);
+    for (int step = 0; step < kSteps; ++step) {
+        uint4 n0 = make_uint4(0, 0, 0, 0), n1 = make_uint4(0, 0, 0, 0);
+        if (step + 1 < kSteps) {
+            const uint64_t boffn = (uint64_t)(step + 1) * 16ull;
+            n0 = *reinterpret_cast<const uint4*>(q0 + boffn);
+            n1 = *reinterpret_cast<const uint4*>(q1 + boffn);
+        }
+        const float ssc0 = sc0[step], ssc1 = sc1[step];
+        const uint32_t x0 = (c0.x >> bshift) & 0xFFu;
+        const uint32_t y0 = (c0.y >> bshift) & 0xFFu;
+        const uint32_t z0 = (c0.z >> bshift) & 0xFFu;
+        const uint32_t w0 = (c0.w >> bshift) & 0xFFu;
+        const uint32_t x1 = (c1.x >> bshift) & 0xFFu;
+        const uint32_t y1 = (c1.y >> bshift) & 0xFFu;
+        const uint32_t z1 = (c1.z >> bshift) & 0xFFu;
+        const uint32_t w1 = (c1.w >> bshift) & 0xFFu;
+        uint32_t a0 = dec_byte_h2_direct(x0, ssc0);
+        uint32_t a1 = dec_byte_h2_direct(x1, ssc1);
+        uint32_t a2 = dec_byte_h2_direct(y0, ssc0);
+        uint32_t a3 = dec_byte_h2_direct(y1, ssc1);
+        const int kb = step * 32 + 2 * pair;
+        uint32_t b0 = 0u, b1 = 0u;
+        if (b_valid) {
+            b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb]);
+            b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 8]);
+        }
+        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+        a0 = dec_byte_h2_direct(z0, ssc0);
+        a1 = dec_byte_h2_direct(z1, ssc1);
+        a2 = dec_byte_h2_direct(w0, ssc0);
+        a3 = dec_byte_h2_direct(w1, ssc1);
+        b0 = 0u;
+        b1 = 0u;
+        if (b_valid) {
+            b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 16]);
+            b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 24]);
+        }
+        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+        c0 = n0;
+        c1 = n1;
+    }
+    s_up[warp][group][2 * pair] = acc[0];
+    s_up[warp][group][2 * pair + 1] = acc[1];
+    s_up[warp][group + 8][2 * pair] = acc[2];
+    s_up[warp][group + 8][2 * pair + 1] = acc[3];
+    __syncthreads();
+    const int tok = tid >> 4, dim = tid & 15;
+    if ((uint64_t)tok < tokens) {
+        const uint64_t gd = d0 + (uint64_t)dim;
+        float mixed = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float gate = hc_fast_sigmoid(s_up[s][dim][tok]);
+            const float hn = __half2float(
+                norm_half[(uint64_t)tok * 8192ull + (uint64_t)s * kHidden + gd]);
+            mixed = fmaf(gate, hn, mixed);
+        }
+        store_float(mixed_out + (uint64_t)tok * kHidden + gd, mixed * 0.25f);
+    }
+}
+
 template <typename T, int QMode>
 KestrelStatus launch_hc_pre_small_fast_typed(
     const T* input,
@@ -3855,8 +4040,9 @@ KestrelStatus launch_hc_pre_small_fast_typed(
         if (static_cast<uint64_t>(workspace_floats) >= needed) {
             float* part_low = low_flat + tokens * 256ull;
             float* part_inj = part_low + kSplit * tokens * 256ull;
-            hc_pre_norm_half_small_kernel<T>
-                <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            hc_pre_norm_stream_small_kernel<T>
+                <<<dim3(static_cast<unsigned>(tokens), 4),
+                   static_cast<unsigned>(tokens > 0 ? 64 : 1), 0, stream>>>(
                     input, norm_weight, norm_half, tokens, eps);
             KestrelStatus status = check_kernel_launch();
             if (status != KESTREL_OK) {
@@ -3872,6 +4058,13 @@ KestrelStatus launch_hc_pre_small_fast_typed(
             status = check_kernel_launch();
             if (status != KESTREL_OK) {
                 return status;
+            }
+            if (tokens <= 4) {
+                hc_pre_up_mix_fused_kernel<T>
+                    <<<128, 128, 0, stream>>>(
+                        part_low, part_inj, up_weight, norm_half, mixed_out,
+                        inject_out, has_inject, tokens);
+                return check_kernel_launch();
             }
             hc_pre_reduce_low_inject_kernel<T, static_cast<int>(kSplit)>
                 <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(

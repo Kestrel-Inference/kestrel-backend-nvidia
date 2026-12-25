@@ -3786,6 +3786,41 @@ __device__ __forceinline__ void moe_mid_bf16_split(const float* ptr,
     *out_lo = make_uint2(lo0.x, lo1.x);
 }
 
+/* The small-batch MoE path stores each mid element as a packed pair of the
+ * high and low BF16 parts of its FP32 value, letting the down kernel skip the
+ * per-block FP32 split conversion repeated across every output channel tile. */
+__device__ __forceinline__ void moe_mid_bf16_packed_split(const float* ptr,
+                                                          uint2* out_hi,
+                                                          uint2* out_lo) {
+    const uint4 packed = *reinterpret_cast<const uint4*>(ptr);
+    *out_hi = make_uint2(__byte_perm(packed.x, packed.y, 0x5410),
+                         __byte_perm(packed.z, packed.w, 0x5410));
+    *out_lo = make_uint2(__byte_perm(packed.x, packed.y, 0x7632),
+                         __byte_perm(packed.z, packed.w, 0x7632));
+}
+
+__device__ __forceinline__ uint2 moe_nvfp4_fragment_bf_raw(
+    uint32_t packed, uint32_t scale_bf16x2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t h0 = 0u, h1 = 0u;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2;\n"
+        "  cvt.rn.bf16x2.e2m1x2 %0, b0; cvt.rn.bf16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1)
+        : "r"(packed));
+    const __nv_bfloat162 hs =
+        *reinterpret_cast<const __nv_bfloat162*>(&scale_bf16x2);
+    const __nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), hs);
+    const __nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), hs);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                      *reinterpret_cast<const uint32_t*>(&p1));
+#else
+    return moe_nvfp4_fragment_bf(packed, scale_bf16x2);
+#endif
+}
+
 template <bool kNvfp4, int kChannelGroups, int kTokenTiles, bool kSkipInvalid,
           bool kTokenIndexedMid = false>
 __device__ __forceinline__ void moe_gate_up_mma_compute(
@@ -3839,7 +3874,7 @@ __device__ __forceinline__ void moe_gate_up_mma_compute(
             xbase[t] =
                 hidden + static_cast<uint64_t>(tile_tokens[t * 8 + row_lane]) *
                              k;
-            if constexpr (kSkipInvalid) {
+            if constexpr (kSkipInvalid && kTokenTiles > 1) {
                 valid_col[t] =
                     (static_cast<int>(t * 8 + row_lane) < tile_count);
             }
@@ -3863,6 +3898,20 @@ __device__ __forceinline__ void moe_gate_up_mma_compute(
                 moe_load_weight_row16_bf<kNvfp4>(
                     weight, rows + rbase + 8, k, col, &qu1[c], &su1b[c],
                     &su1[c]);
+            }
+            uint2 act_cache[4];
+            if constexpr (kSkipInvalid && kTokenTiles == 1) {
+                // One token tile: the eight rows are always fully covered, so
+                // invalid lanes (tile_tokens == 0) safely load token zero's row
+                // and their MMA columns are discarded by the epilogue.
+                const uint4* ap =
+                    reinterpret_cast<const uint4*>(xbase[0] + col);
+                const uint4 first = ap[0];
+                const uint4 last = ap[1];
+                act_cache[0] = make_uint2(first.x, first.y);
+                act_cache[1] = make_uint2(first.z, first.w);
+                act_cache[2] = make_uint2(last.x, last.y);
+                act_cache[3] = make_uint2(last.z, last.w);
             }
 #pragma unroll
             for (int slice = 0; slice < 4; ++slice) {
@@ -3902,7 +3951,9 @@ __device__ __forceinline__ void moe_gate_up_mma_compute(
                 for (int t = 0; t < kTokenTiles; ++t) {
                     if (t < active_tiles) {
                         uint2 act;
-                        if constexpr (kSkipInvalid) {
+                        if constexpr (kSkipInvalid && kTokenTiles == 1) {
+                            act = act_cache[slice];
+                        } else if constexpr (kSkipInvalid) {
                             act = make_uint2(0u, 0u);
                             if (valid_col[t]) {
                                 act = *reinterpret_cast<const uint2*>(
@@ -3960,9 +4011,25 @@ __device__ __forceinline__ void moe_gate_up_mma_compute(
                             }
                             gate *= out_scale;
                             up *= out_scale;
-                            mid[row_index * max_intermediate +
-                                channel] =
-                                moe_fast_silu_f32(gate) * up;
+                            const float value = moe_fast_silu_f32(gate) * up;
+                            if constexpr (kSkipInvalid) {
+                                const __nv_bfloat16 hi =
+                                    __float2bfloat16_rn(value);
+                                const __nv_bfloat16 lo = __float2bfloat16_rn(
+                                    value - __bfloat162float(hi));
+                                const uint32_t packed =
+                                    static_cast<uint32_t>(
+                                        __bfloat16_as_ushort(hi)) |
+                                    (static_cast<uint32_t>(
+                                         __bfloat16_as_ushort(lo))
+                                     << 16);
+                                reinterpret_cast<uint32_t*>(
+                                    mid)[row_index * max_intermediate +
+                                         channel] = packed;
+                            } else {
+                                mid[row_index * max_intermediate +
+                                    channel] = value;
+                            }
                         }
                     }
                     __syncthreads();
@@ -4056,10 +4123,19 @@ __device__ __forceinline__ void moe_down_mma_compute(
                     const uint32_t x0 = (upper ? q0[c].y : q0[c].x) >> shift;
                     const uint32_t x1 = (upper ? q1[c].y : q1[c].x) >> shift;
                     if constexpr (kNvfp4) {
-                        lf[c] = {moe_nvfp4_fragment_bf(x0 & 0xFFFFu, s0b[c]),
-                                 make_uint2(0u, 0u)};
-                        hf[c] = {moe_nvfp4_fragment_bf(x1 & 0xFFFFu, s1b[c]),
-                                 make_uint2(0u, 0u)};
+                        if constexpr (kSkipInvalid) {
+                            lf[c] = {moe_nvfp4_fragment_bf_raw(
+                                         x0 & 0xFFFFu, s0b[c]),
+                                     make_uint2(0u, 0u)};
+                            hf[c] = {moe_nvfp4_fragment_bf_raw(
+                                         x1 & 0xFFFFu, s1b[c]),
+                                     make_uint2(0u, 0u)};
+                        } else {
+                            lf[c] = {moe_nvfp4_fragment_bf(x0 & 0xFFFFu, s0b[c]),
+                                     make_uint2(0u, 0u)};
+                            hf[c] = {moe_nvfp4_fragment_bf(x1 & 0xFFFFu, s1b[c]),
+                                     make_uint2(0u, 0u)};
+                        }
                     } else {
                         lf[c] = moe_weight_fragment_split<kNvfp4>(x0 & 0xFFFFu, s0[c]);
                         hf[c] = moe_weight_fragment_split<kNvfp4>(x1 & 0xFFFFu, s1[c]);
@@ -4072,12 +4148,8 @@ __device__ __forceinline__ void moe_down_mma_compute(
                     if (t < active_tiles) {
                         uint2 act_hi, act_lo;
                         if constexpr (kSkipInvalid) {
-                            act_hi = make_uint2(0u, 0u);
-                            act_lo = make_uint2(0u, 0u);
-                            if (valid_col[t]) {
-                                moe_mid_bf16_split(mbase[t] + act_col, &act_hi,
-                                                   &act_lo);
-                            }
+                            moe_mid_bf16_packed_split(mbase[t] + act_col,
+                                                      &act_hi, &act_lo);
                         } else {
                             moe_mid_bf16_split(mbase[t] + act_col, &act_hi,
                                                &act_lo);
@@ -4180,7 +4252,6 @@ __device__ __forceinline__ void moe_down_mma_small_combined(
         float d[kChannelGroups][4] = {};
         const float* mbase =
             mid + static_cast<uint64_t>(tile_keys[row_lane]) * max_intermediate;
-        const bool valid_col = (static_cast<int>(row_lane) < tile_count);
         for (uint64_t col = warp * 64 + pair * 16; col < k; col += 512) {
             uint2 q0[kChannelGroups], q1[kChannelGroups];
             float s0[kChannelGroups], s1[kChannelGroups];
@@ -4203,8 +4274,8 @@ __device__ __forceinline__ void moe_down_mma_small_combined(
                     const uint32_t x0 = (upper ? q0[c].y : q0[c].x) >> shift;
                     const uint32_t x1 = (upper ? q1[c].y : q1[c].x) >> shift;
                     if constexpr (kNvfp4) {
-                        lf[c] = moe_nvfp4_fragment_bf(x0 & 0xFFFFu, s0b[c]);
-                        hf[c] = moe_nvfp4_fragment_bf(x1 & 0xFFFFu, s1b[c]);
+                        lf[c] = moe_nvfp4_fragment_bf_raw(x0 & 0xFFFFu, s0b[c]);
+                        hf[c] = moe_nvfp4_fragment_bf_raw(x1 & 0xFFFFu, s1b[c]);
                     } else {
                         lf[c] = moe_weight_fragment_split<kNvfp4>(x0 & 0xFFFFu, s0[c]).hi;
                         hf[c] = moe_weight_fragment_split<kNvfp4>(x1 & 0xFFFFu, s1[c]).hi;
@@ -4212,15 +4283,9 @@ __device__ __forceinline__ void moe_down_mma_small_combined(
                 }
                 const uint64_t act_col =
                     col + static_cast<uint64_t>(slice) * 4;
-                uint2 act_hi = make_uint2(0u, 0u);
-                uint2 act_lo = make_uint2(0u, 0u);
-                if constexpr (kSkipInvalid) {
-                    if (valid_col) {
-                        moe_mid_bf16_split(mbase + act_col, &act_hi, &act_lo);
-                    }
-                } else {
-                    moe_mid_bf16_split(mbase + act_col, &act_hi, &act_lo);
-                }
+                uint2 act_hi;
+                uint2 act_lo;
+                moe_mid_bf16_packed_split(mbase + act_col, &act_hi, &act_lo);
 #pragma unroll
                 for (int c = 0; c < kChannelGroups; ++c) {
                     mma_bf16_m16n8k16(d[c], lf[c], hf[c], act_hi);

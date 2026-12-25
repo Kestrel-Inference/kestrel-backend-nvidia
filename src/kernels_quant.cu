@@ -2353,20 +2353,20 @@ __global__ void gemm_quant_nvfp4_mma_small_kernel(
             make_uint2(first.x, first.y), make_uint2(first.z, first.w),
             make_uint2(last.x, last.y), make_uint2(last.z, last.w)};
         uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
-        float scale0 = 0.0f, scale1 = 0.0f;
+        uint32_t scale0 = 0u, scale1 = 0u;
         if (static_cast<int>(group) < 16 && row + group < n) {
             const uint64_t index = ((row + group) * k + col) >> 4;
             q0 = reinterpret_cast<const uint2*>(w.qdata)[index];
-            scale0 = native_decode_e4m3(scales[index]);
+            scale0 = nvfp4_e4m3_to_bf16x2(scales[index]);
             q1 = reinterpret_cast<const uint2*>(w.qdata)[index + k / 2];
-            scale1 = native_decode_e4m3(scales[index + k / 2]);
+            scale1 = nvfp4_e4m3_to_bf16x2(scales[index + k / 2]);
         }
 #pragma unroll
         for (int slice = 0; slice < 4; ++slice) {
             const unsigned shift = (slice & 1) * 16;
-            const uint2 low = nvfp4_fragment(
+            const uint2 low = nvfp4_fragment_bf(
                 (slice < 2 ? q0.x : q0.y) >> shift, scale0);
-            const uint2 high = nvfp4_fragment(
+            const uint2 high = nvfp4_fragment_bf(
                 (slice < 2 ? q1.x : q1.y) >> shift, scale1);
             const uint2 x = act[slice];
             asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -2429,8 +2429,8 @@ __global__ void gemm_quant_nvfp4_mma_small_k_kernel(
     for (int it = 0; it < ITERS; ++it) {
         const uint2 q0 = wq0[it * 32];
         const uint2 q1 = wq1[it * 32];
-        const float scale0 = native_decode_e4m3(sc0[it * 32]);
-        const float scale1 = native_decode_e4m3(sc1[it * 32]);
+        const uint32_t scale0 = nvfp4_e4m3_to_bf16x2(sc0[it * 32]);
+        const uint32_t scale1 = nvfp4_e4m3_to_bf16x2(sc1[it * 32]);
         uint4 first = make_uint4(0, 0, 0, 0), last = make_uint4(0, 0, 0, 0);
         if (has_tok) {
             const uint4* ptr = reinterpret_cast<const uint4*>(ap + it * 512);
@@ -2443,9 +2443,9 @@ __global__ void gemm_quant_nvfp4_mma_small_k_kernel(
 #pragma unroll
         for (int slice = 0; slice < 4; ++slice) {
             const unsigned shift = (slice & 1) * 16;
-            const uint2 low = nvfp4_fragment(
+            const uint2 low = nvfp4_fragment_bf(
                 (slice < 2 ? q0.x : q0.y) >> shift, scale0);
-            const uint2 high = nvfp4_fragment(
+            const uint2 high = nvfp4_fragment_bf(
                 (slice < 2 ? q1.x : q1.y) >> shift, scale1);
             const uint2 x = act[slice];
             asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -2517,14 +2517,14 @@ __global__ void gemm_quant_nvfp4_mma_rows_kernel(
             const uint2 q0 = reinterpret_cast<const uint2*>(w.qdata)[index];
             const uint2 q1 =
                 reinterpret_cast<const uint2*>(w.qdata)[index + k / 2];
-            const float scale0 = native_decode_e4m3(scales[index]);
-            const float scale1 = native_decode_e4m3(scales[index + k / 2]);
+            const uint32_t scale0 = nvfp4_e4m3_to_bf16x2(scales[index]);
+            const uint32_t scale1 = nvfp4_e4m3_to_bf16x2(scales[index + k / 2]);
 #pragma unroll
             for (int slice = 0; slice < 4; ++slice) {
                 const unsigned shift = (slice & 1) * 16;
-                const uint2 low = nvfp4_fragment(
+                const uint2 low = nvfp4_fragment_bf(
                     (slice < 2 ? q0.x : q0.y) >> shift, scale0);
-                const uint2 high = nvfp4_fragment(
+                const uint2 high = nvfp4_fragment_bf(
                     (slice < 2 ? q1.x : q1.y) >> shift, scale1);
 #pragma unroll
                 for (int t = 0; t < Tiles; ++t) {
@@ -4029,6 +4029,18 @@ KestrelStatus launch_gemm_quantized(const WeightDesc& weight,
                             return pdl_launch_status(pdl_launch_kernel(
                                 use_pdl, grid, dim3(256), 0, stream,
                                 gemm_quant_nvfp4_mma_small_k_kernel<4096>, input,
+                                weight, output, m, n));
+                        }
+                        if (k == 6144) {
+                            return pdl_launch_status(pdl_launch_kernel(
+                                use_pdl, grid, dim3(256), 0, stream,
+                                gemm_quant_nvfp4_mma_small_k_kernel<6144>, input,
+                                weight, output, m, n));
+                        }
+                        if (k == 10240) {
+                            return pdl_launch_status(pdl_launch_kernel(
+                                use_pdl, grid, dim3(256), 0, stream,
+                                gemm_quant_nvfp4_mma_small_k_kernel<10240>, input,
                                 weight, output, m, n));
                         }
                         return pdl_launch_status(pdl_launch_kernel(
