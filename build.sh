@@ -67,7 +67,17 @@ else
     cap="${cap//[[:space:]]/}"
     [[ -z "$cap" ]] && continue
     if [[ "$cap" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
-      add_arch "sm_${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      major="${BASH_REMATCH[1]}"
+      minor="${BASH_REMATCH[2]}"
+      suffix=""
+      # Blackwell (12.0/12.1) block-scaled NVFP4 MMA needs the
+      # architecture-specific target (sm_120a/sm_121a); a plain sm_120
+      # build compiles those kernels out and silently falls back to the
+      # portable path.
+      if [[ "$major" == "12" && ( "$minor" == "0" || "$minor" == "1" ) ]]; then
+        suffix="a"
+      fi
+      add_arch "sm_${major}${minor}${suffix}"
     else
       echo "warning: ignoring unrecognized compute_cap '$cap' from nvidia-smi" >&2
     fi
