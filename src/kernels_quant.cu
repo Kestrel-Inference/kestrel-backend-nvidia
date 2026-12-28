@@ -3145,7 +3145,7 @@ __device__ __forceinline__ void qp_fp4_compute_stage(
         if (chunk_k >= k) {
             break;
         }
-        uint32_t af[2][4];
+        uint32_t af[2][4] = {};
         uint32_t sfa[2];
 #pragma unroll
         for (int ms = 0; ms < 2; ++ms) {
@@ -3169,7 +3169,7 @@ __device__ __forceinline__ void qp_fp4_compute_stage(
             const unsigned pseg = chunk * 2u + prov_matrix;
             const uint32_t baddr =
                 qp_fp4_shared_addr(&stage->b_codes[prow][pseg * 16u]);
-            uint32_t b0, b1;
+            uint32_t b0 = 0, b1 = 0;
             qp_fp4_ldmatrix_x2(b0, b1, baddr);
             const unsigned brow = brow_base + g;
             const uint32_t sfb = *reinterpret_cast<const uint32_t*>(

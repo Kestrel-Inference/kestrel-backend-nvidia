@@ -5670,10 +5670,11 @@ KestrelStatus launch_qsa_indexer_select(
                                     cudaStream_t launch_stream)
         -> KestrelStatus {
         const bool small = p.group_budget <= 512u;
-        const bool allow_unsorted =
-            num_heads == 4 && kv_heads == 1 && head_dim == 128 &&
-            p.tokens >= 64u;
-        const bool unsorted = small && allow_unsorted;
+        // Unordered selection uses atomic ballot positions for ties and
+        // non-prefix sums; different warp schedules can permute top-k ties
+        // and change the exact selected row order. Keep deterministic sorted
+        // output so greedy token hashes stay reproducible across runs.
+        const bool unsorted = false;
         uint64_t cache_bytes =
             static_cast<uint64_t>(p.max_groups) * sizeof(float);
         const size_t reserve = small ? 13u * 1024u : 25u * 1024u;

@@ -3607,8 +3607,9 @@ constexpr int kMoeMmaDownTokenTiles = 4;
 constexpr int kMoeMmaSmallTokenTiles = 1;
 constexpr int kMoeMmaSmallChannelGroups = 1;
 constexpr int kMoeMmaSmallDownChannelGroups = 4;
-constexpr uint64_t kMoeSmallBatchMaxTokens = 16;
-constexpr int kMoeSmallMaxAssignments = 128;
+constexpr uint64_t kMoeSmallBatchMaxTokens = 64;
+constexpr int kMoeSmallMaxAssignments =
+    static_cast<int>(kMoeSmallBatchMaxTokens) * 8;
 
 __device__ __forceinline__ float moe_fast_silu_f32(float value) {
     return value / (1.0f + __expf(-value));
@@ -4663,27 +4664,25 @@ __global__ __launch_bounds__(256, 3) void moe_cached_small_gate_up_mma_kernel(
     }
     __syncthreads();
     if (shared_group) {
-        if (threadIdx.x < tokens) {
+        for (uint64_t token = threadIdx.x; token < tokens;
+             token += blockDim.x) {
             const uint32_t pos = atomicAdd(&local_count, 1u);
             if (pos < kMoeSmallMaxAssignments) {
                 local_keys[pos] =
-                    static_cast<uint32_t>(threadIdx.x * slots + top_k);
+                    static_cast<uint32_t>(token * slots + top_k);
             }
         }
         __syncthreads();
     } else {
         const uint64_t total = tokens * top_k;
-        if (threadIdx.x < total) {
+        for (uint64_t a = threadIdx.x; a < total; a += blockDim.x) {
             const uint32_t expert = selected_idx[flat];
-            if (selected_idx[threadIdx.x] == expert) {
-                atomicMin(&owner_flat, threadIdx.x);
+            if (selected_idx[a] == expert) {
+                atomicMin(&owner_flat, static_cast<uint32_t>(a));
                 const uint32_t pos = atomicAdd(&local_count, 1u);
                 if (pos < kMoeSmallMaxAssignments) {
-                    const uint32_t token = static_cast<uint32_t>(
-                        static_cast<uint64_t>(threadIdx.x) / top_k);
-                    const uint32_t rank = static_cast<uint32_t>(
-                        static_cast<uint64_t>(threadIdx.x) -
-                        static_cast<uint64_t>(token) * top_k);
+                    const uint32_t token = static_cast<uint32_t>(a / top_k);
+                    const uint32_t rank = static_cast<uint32_t>(a % top_k);
                     local_keys[pos] = token * static_cast<uint32_t>(slots) +
                                       rank;
                 }
@@ -4784,27 +4783,25 @@ __global__ __launch_bounds__(256, 3) void moe_cached_small_down_mma_kernel(
     }
     __syncthreads();
     if (shared_group) {
-        if (threadIdx.x < tokens) {
+        for (uint64_t token = threadIdx.x; token < tokens;
+             token += blockDim.x) {
             const uint32_t pos = atomicAdd(&local_count, 1u);
             if (pos < kMoeSmallMaxAssignments) {
                 local_keys[pos] =
-                    static_cast<uint32_t>(threadIdx.x * slots + top_k);
+                    static_cast<uint32_t>(token * slots + top_k);
             }
         }
         __syncthreads();
     } else {
         const uint64_t total = tokens * top_k;
-        if (threadIdx.x < total) {
+        for (uint64_t a = threadIdx.x; a < total; a += blockDim.x) {
             const uint32_t expert = selected_idx[flat];
-            if (selected_idx[threadIdx.x] == expert) {
-                atomicMin(&owner_flat, threadIdx.x);
+            if (selected_idx[a] == expert) {
+                atomicMin(&owner_flat, static_cast<uint32_t>(a));
                 const uint32_t pos = atomicAdd(&local_count, 1u);
                 if (pos < kMoeSmallMaxAssignments) {
-                    const uint32_t token = static_cast<uint32_t>(
-                        static_cast<uint64_t>(threadIdx.x) / top_k);
-                    const uint32_t rank = static_cast<uint32_t>(
-                        static_cast<uint64_t>(threadIdx.x) -
-                        static_cast<uint64_t>(token) * top_k);
+                    const uint32_t token = static_cast<uint32_t>(a / top_k);
+                    const uint32_t rank = static_cast<uint32_t>(a % top_k);
                     local_keys[pos] = token * static_cast<uint32_t>(slots) +
                                       rank;
                 }

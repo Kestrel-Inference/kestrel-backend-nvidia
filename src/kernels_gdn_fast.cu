@@ -1509,9 +1509,13 @@ __global__ __launch_bounds__(512, 1) void gdn_fused_lane_kernel(
         }
         /* The shifted history is the new conv_state (same semantics as the
          * tail kernel, including seq_len < 3).  Blocks sharing a key head
-         * read identical q/k history; only the first writes it. */
-        const bool owns_history =
-            (is_q || is_k) ? (v_head == k_head * gqa_ratio) : true;
+         * read identical q/k history; only the first writes it.  In-place
+         * updates cannot be written here when sibling v-head blocks of the
+         * same key head still read the shared q/k history concurrently:
+         * the caller runs the tail update kernel once all blocks finish. */
+        const bool in_place_gqa_race = !kStateOut && (gqa_ratio > 1);
+        const bool owns_history = !in_place_gqa_race &&
+            ((is_q || is_k) ? (v_head == k_head * gqa_ratio) : true);
         if (owns_history) {
             store_float(conv_state + hist + 0ull, h0);
             store_float(conv_state + hist + 1ull, h1);
@@ -2159,7 +2163,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
     const float* __restrict__ a_log, const T* __restrict__ norm_weight,
     const T* __restrict__ conv_state_ro, float* __restrict__ ssm_state,
     T* __restrict__ out, SeqLaunchMetadata meta, uint64_t num_k_heads,
-    uint64_t num_v_heads, uint64_t tokens, float rms_eps, float l2norm_eps,
+    uint64_t num_v_heads, float rms_eps, float l2norm_eps,
     int sigmoid_gate, unsigned long long* __restrict__ timing) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     ProtoShared& sm = *reinterpret_cast<ProtoShared*>(smem_raw);
@@ -2173,10 +2177,17 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
     if (v_head >= num_v_heads) {
         return;
     }
-    const uint64_t slot =
-        meta.use_device != 0
-            ? static_cast<uint64_t>(meta.seq_slots_device[0])
-            : meta.slot;
+    SeqLaunchMetadata resolved = meta;
+    if (meta.use_device != 0) {
+        resolved.seq_index = static_cast<uint64_t>(blockIdx.y);
+    }
+    uint64_t token_offset = 0;
+    uint64_t seq_len = 0;
+    uint64_t slot = 0;
+    resolve_seq_launch_metadata(resolved, &token_offset, &seq_len, &slot);
+    if (seq_len == 0) {
+        return;
+    }
     const uint64_t gqa_ratio = num_v_heads / num_k_heads;
     const uint64_t k_head = v_head / gqa_ratio;
     const uint64_t q_dim = num_k_heads * static_cast<uint64_t>(S);
@@ -2273,8 +2284,9 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
             T* dst = s_raw + static_cast<size_t>(r) * (3 * S) + seg * S +
                      c * EPC;
             const T* src =
-                qkv + (tok < tokens ? tok : 0ull) * conv_dim + ch;
-            cp16(dst, src, tok < tokens ? 16 : 0);
+                qkv + (tok < seq_len ? token_offset + tok : 0ull) * conv_dim +
+                ch;
+            cp16(dst, src, tok < seq_len ? 16 : 0);
         }
         constexpr int ZTOT = CK * CPS;
         T* z_dst_base = s_z + static_cast<size_t>(z_buf) * CK * S;
@@ -2285,10 +2297,10 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
             T* dst = z_dst_base + static_cast<size_t>(r) * S +
                      static_cast<uint64_t>(c) * EPC;
             const T* src =
-                z + (tok < tokens ? tok : 0ull) * v_total +
+                z + (tok < seq_len ? token_offset + tok : 0ull) * v_total +
                 v_head * static_cast<uint64_t>(S) +
                 static_cast<uint64_t>(c) * EPC;
-            cp16(dst, src, tok < tokens ? 16 : 0);
+            cp16(dst, src, tok < seq_len ? 16 : 0);
         }
         cp_commit();
     };
@@ -2298,9 +2310,10 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
     cp_wait0();
     __syncthreads();
 
-    const uint64_t chunks = (tokens + CK - 1) / CK;
+    const uint64_t chunks = (seq_len + CK - 1) / CK;
     float* s_o = sm.scratch;
-    const bool track = timing != nullptr && blockIdx.x == 0 && tid == 0;
+    const bool track = timing != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
+                       tid == 0;
     unsigned long long phase[8] = {};
     unsigned long long t_prev = 0;
     if (track) {
@@ -2308,7 +2321,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
     }
     for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
         const uint64_t base = chunk * static_cast<uint64_t>(CK);
-        const bool full = base + static_cast<uint64_t>(CK) <= tokens;
+        const bool full = base + static_cast<uint64_t>(CK) <= seq_len;
         const int z_buf = static_cast<int>(chunk & 1ull);
 
         if (tid < 3 * S) {
@@ -2334,7 +2347,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
             } else {
                 for (int r = 0; r < CK; ++r) {
                     const uint64_t token = base + static_cast<uint64_t>(r);
-                    const bool live = token < tokens;
+                    const bool live = token < seq_len;
                     const float raw =
                         live ? to_float(s_raw[r * (3 * S) + tid]) : 0.0f;
                     const float conv = fmaf(
@@ -2357,9 +2370,9 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
             const uint64_t token = base + static_cast<uint64_t>(i);
             float gate_log = 0.0f;
             float beta = 0.0f;
-            if (token < tokens) {
+            if (token < seq_len) {
                 const size_t idx =
-                    token * num_v_heads + v_head;
+                    (token_offset + token) * num_v_heads + v_head;
                 const float a_value = to_float(a[idx]);
                 const float b_value = to_float(b[idx]);
                 gate_log = neg_exp_a * proto_softplus(a_value + dt_b);
@@ -2385,7 +2398,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
         }
         __syncthreads();
         if (track) { unsigned long long c = clock64(); phase[0] += c - t_prev; t_prev = c; }
-        if (base + static_cast<uint64_t>(CK) < tokens) {
+        if (base + static_cast<uint64_t>(CK) < seq_len) {
             issue_prefetch(base + static_cast<uint64_t>(CK), z_buf ^ 1);
         }
 
@@ -2557,7 +2570,7 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
         // fused prefill kernel).
         if (warp < CK) {
             const uint64_t token = base + static_cast<uint64_t>(warp);
-            if (token < tokens) {
+            if (token < seq_len) {
                 const float4 o4 = *reinterpret_cast<const float4*>(
                     &s_o[warp * S + lane * 4]);
                 float sq = (o4.x * o4.x + o4.z * o4.z) +
@@ -2571,7 +2584,8 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
                 const float4 nw =
                     *reinterpret_cast<const float4*>(&sm.norm[lane * 4]);
                 const uint64_t out_index =
-                    token * v_total + v_head * static_cast<uint64_t>(S) +
+                    (token_offset + token) * v_total +
+                    v_head * static_cast<uint64_t>(S) +
                     static_cast<uint64_t>(lane) * 4;
                 const float vals[4] = {o4.x, o4.y, o4.z, o4.w};
                 const float nws[4] = {nw.x, nw.y, nw.z, nw.w};
@@ -2623,13 +2637,14 @@ __global__ __launch_bounds__(512, 1) void gdn_chunk_prefill_kernel(
 
 
 template <typename T>
-KestrelStatus launch_gdn_chunk_single(
+KestrelStatus launch_gdn_chunk_multi(
     const T* qkv, const T* z, const T* b, const T* a, const T* conv_weight,
     const float* dt_bias, const float* a_log, const T* norm_weight, T* out,
     T* conv_state, float* ssm_state, const uint32_t* seq_slots,
     const uint32_t* query_lens, int metadata_on_device, uint64_t tokens,
-    uint64_t num_k_heads, uint64_t num_v_heads, float rms_eps,
-    float l2norm_eps, int sigmoid_gate, cudaStream_t stream) {
+    uint64_t num_k_heads, uint64_t num_v_heads, uint64_t num_seqs,
+    float rms_eps, float l2norm_eps, int sigmoid_gate,
+    cudaStream_t stream) {
     const bool device_meta = metadata_on_device != 0;
     SeqLaunchMetadata meta{};
     if (device_meta) {
@@ -2653,23 +2668,74 @@ KestrelStatus launch_gdn_chunk_single(
     if (status != KESTREL_OK) {
         return status;
     }
-    const dim3 grid(static_cast<unsigned>(num_v_heads));
-    gdn_chunk_prefill_kernel<T><<<grid, 512, shared_bytes, stream>>>(
-        qkv, z, b, a, conv_weight, dt_bias, a_log, norm_weight, conv_state,
-        ssm_state, out, meta, num_k_heads, num_v_heads, tokens, rms_eps,
-        l2norm_eps, sigmoid_gate, nullptr);
-    status = check_kernel_launch();
-    if (status != KESTREL_OK) {
-        return status;
+    const uint64_t grid_seqs = device_meta ? num_seqs : 1ull;
+    const dim3 grid(static_cast<unsigned>(num_v_heads),
+                    static_cast<unsigned>(grid_seqs));
+    uint64_t host_offset = 0;
+    const uint64_t launches = device_meta ? 1ull : num_seqs;
+    for (uint64_t launch = 0; launch < launches; ++launch) {
+        if (!device_meta) {
+            const uint64_t seq_len = query_lens[launch];
+            meta.use_device = 0;
+            meta.token_offset = host_offset;
+            meta.seq_len = seq_len;
+            meta.slot = seq_slots[launch];
+            host_offset += seq_len;
+            if (seq_len == 0) {
+                continue;
+            }
+        }
+        gdn_chunk_prefill_kernel<T><<<grid, 512, shared_bytes, stream>>>(
+            qkv, z, b, a, conv_weight, dt_bias, a_log, norm_weight,
+            conv_state, ssm_state, out, meta, num_k_heads, num_v_heads,
+            rms_eps, l2norm_eps, sigmoid_gate, nullptr);
+        status = check_kernel_launch();
+        if (status != KESTREL_OK) {
+            return status;
+        }
     }
     const uint64_t q_dim = num_k_heads * 128ull;
     const uint64_t v_total = num_v_heads * 128ull;
     const uint64_t conv_dim = 2ull * q_dim + v_total;
     const unsigned conv_blocks =
         grid_stride_blocks(static_cast<size_t>(conv_dim));
-    gdn_update_conv_state_fast_kernel<T>
-        <<<conv_blocks, 256, 0, stream>>>(qkv, conv_state, meta, conv_dim);
-    return check_kernel_launch();
+    if (!device_meta) {
+        host_offset = 0;
+        for (uint64_t seq = 0; seq < num_seqs; ++seq) {
+            const uint64_t seq_len = query_lens[seq];
+            SeqLaunchMetadata smeta{};
+            smeta.use_device = 0;
+            smeta.token_offset = host_offset;
+            smeta.seq_len = seq_len;
+            smeta.slot = seq_slots[seq];
+            host_offset += seq_len;
+            if (seq_len == 0) {
+                continue;
+            }
+            gdn_update_conv_state_fast_kernel<T>
+                <<<conv_blocks, 256, 0, stream>>>(qkv, conv_state, smeta,
+                                                  conv_dim);
+            status = check_kernel_launch();
+            if (status != KESTREL_OK) {
+                return status;
+            }
+        }
+        return KESTREL_OK;
+    }
+    for (uint64_t seq = 0; seq < num_seqs; ++seq) {
+        SeqLaunchMetadata smeta{};
+        smeta.use_device = 1;
+        smeta.query_lens_device = query_lens;
+        smeta.seq_slots_device = seq_slots;
+        smeta.seq_index = seq;
+        gdn_update_conv_state_fast_kernel<T>
+            <<<conv_blocks, 256, 0, stream>>>(qkv, conv_state, smeta, conv_dim);
+        status = check_kernel_launch();
+        if (status != KESTREL_OK) {
+            return status;
+        }
+    }
+    return KESTREL_OK;
 }
 
 }  // namespace gdn_chunk
@@ -2712,7 +2778,32 @@ KestrelStatus launch_gdn_lane_fused(
             qkv, z, b, a, conv_weight, dt_bias, a_log, norm_weight,
             conv_state_in, ssm_state_in, conv_state, ssm_state, out, base,
             num_k_heads, num_v_heads, rms_eps, l2norm_eps, sigmoid_gate);
-        return check_kernel_launch();
+        KestrelStatus status = check_kernel_launch();
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (!kStateOut && num_v_heads > num_k_heads) {
+            const uint64_t q_dim = num_k_heads * 128ull;
+            const uint64_t v_total = num_v_heads * 128ull;
+            const uint64_t conv_dim = 2ull * q_dim + v_total;
+            const unsigned conv_blocks =
+                grid_stride_blocks(static_cast<size_t>(conv_dim));
+            for (uint64_t seq = 0; seq < num_seqs; ++seq) {
+                SeqLaunchMetadata smeta{};
+                smeta.use_device = 1;
+                smeta.query_lens_device = query_lens;
+                smeta.seq_slots_device = seq_slots;
+                smeta.seq_index = seq;
+                gdn_update_conv_state_fast_kernel<T>
+                    <<<conv_blocks, 256, 0, stream>>>(qkv, conv_state, smeta,
+                                                      conv_dim);
+                status = check_kernel_launch();
+                if (status != KESTREL_OK) {
+                    return status;
+                }
+            }
+        }
+        return KESTREL_OK;
     }
     uint64_t token_index = 0;
     for (uint64_t seq = 0; seq < num_seqs; ++seq) {
@@ -2734,6 +2825,20 @@ KestrelStatus launch_gdn_lane_fused(
         KestrelStatus status = check_kernel_launch();
         if (status != KESTREL_OK) {
             return status;
+        }
+        if (!kStateOut && num_v_heads > num_k_heads) {
+            const uint64_t q_dim = num_k_heads * 128ull;
+            const uint64_t v_total = num_v_heads * 128ull;
+            const uint64_t conv_dim = 2ull * q_dim + v_total;
+            const unsigned conv_blocks =
+                grid_stride_blocks(static_cast<size_t>(conv_dim));
+            gdn_update_conv_state_fast_kernel<T>
+                <<<conv_blocks, 256, 0, stream>>>(qkv, conv_state, meta,
+                                                  conv_dim);
+            status = check_kernel_launch();
+            if (status != KESTREL_OK) {
+                return status;
+            }
         }
         token_index += seq_len;
     }
@@ -3273,7 +3378,7 @@ KestrelStatus launch_gdn_fast(const void* qkv,
         (metadata_on_device == 0 || num_seqs <= 65535u);
     const bool use_chunk_prefill =
         key_head_dim == 128 && value_head_dim == 128 && conv_kernel == 4 &&
-        tokens >= 256 && num_seqs == 1 && num_k_heads > 0 &&
+        tokens >= 256 && num_seqs > 0 && num_k_heads > 0 &&
         num_v_heads >= num_k_heads && num_v_heads <= 0x7FFFFFFFull &&
         (num_v_heads % num_k_heads) == 0 &&
         (metadata_on_device == 0 || num_seqs <= 65535u);
@@ -3334,7 +3439,7 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     num_seqs, rms_eps, l2norm_eps, sigmoid_gate, stream);
             }
             if (use_chunk_prefill) {
-                return gdn_chunk::launch_gdn_chunk_single<float>(
+                return gdn_chunk::launch_gdn_chunk_multi<float>(
                     static_cast<const float*>(qkv),
                     static_cast<const float*>(z),
                     static_cast<const float*>(b),
@@ -3344,7 +3449,8 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     static_cast<float*>(out),
                     static_cast<float*>(conv_state), ssm_state, seq_slots,
                     query_lens, metadata_on_device, tokens, num_k_heads,
-                    num_v_heads, rms_eps, l2norm_eps, sigmoid_gate, stream);
+                    num_v_heads, num_seqs, rms_eps, l2norm_eps, sigmoid_gate,
+                    stream);
             }
             if (use_prefill_fused) {
                 return launch_gdn_prefill_fused<float>(
@@ -3416,7 +3522,7 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     num_seqs, rms_eps, l2norm_eps, sigmoid_gate, stream);
             }
             if (use_chunk_prefill) {
-                return gdn_chunk::launch_gdn_chunk_single<__half>(
+                return gdn_chunk::launch_gdn_chunk_multi<__half>(
                     static_cast<const __half*>(qkv),
                     static_cast<const __half*>(z),
                     static_cast<const __half*>(b),
@@ -3426,7 +3532,8 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     static_cast<__half*>(out),
                     static_cast<__half*>(conv_state), ssm_state, seq_slots,
                     query_lens, metadata_on_device, tokens, num_k_heads,
-                    num_v_heads, rms_eps, l2norm_eps, sigmoid_gate, stream);
+                    num_v_heads, num_seqs, rms_eps, l2norm_eps, sigmoid_gate,
+                    stream);
             }
             if (use_prefill_fused) {
                 return launch_gdn_prefill_fused<__half>(
@@ -3499,7 +3606,7 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     stream);
             }
             if (use_chunk_prefill) {
-                return gdn_chunk::launch_gdn_chunk_single<__nv_bfloat16>(
+                return gdn_chunk::launch_gdn_chunk_multi<__nv_bfloat16>(
                     static_cast<const __nv_bfloat16*>(qkv),
                     static_cast<const __nv_bfloat16*>(z),
                     static_cast<const __nv_bfloat16*>(b),
@@ -3509,7 +3616,8 @@ KestrelStatus launch_gdn_fast(const void* qkv,
                     static_cast<__nv_bfloat16*>(out),
                     static_cast<__nv_bfloat16*>(conv_state), ssm_state, seq_slots,
                     query_lens, metadata_on_device, tokens, num_k_heads,
-                    num_v_heads, rms_eps, l2norm_eps, sigmoid_gate, stream);
+                    num_v_heads, num_seqs, rms_eps, l2norm_eps, sigmoid_gate,
+                    stream);
             }
             if (use_prefill_fused) {
                 return launch_gdn_prefill_fused<__nv_bfloat16>(
