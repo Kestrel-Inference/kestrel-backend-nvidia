@@ -1130,9 +1130,35 @@ __global__ void dflash2_selector_kernel(SelectorParams p) {
                         }
                     }
                     if (p.out_q != nullptr) {
-                        for (uint64_t c = 0; c < p.topk; ++c) {
-                            p.out_q[row * p.topk + c] =
-                                (c == chosen) ? 1.0f : 0.0f;
+                        // The argmax pick is the argmax of the scores, but its
+                        // selector weight still carries the candidate's share
+                        // 1/z = exp(best)/sum(exp(score)) (temperature 1.0),
+                        // matching Basalt's candidate_pick confidence. A
+                        // one-hot row would erase it and pin every greedy
+                        // draft confidence to 1.0. Degenerate rows (non-finite
+                        // scores / empty z) keep the one-hot fallback.
+                        float z = 0.0f;
+                        if (isfinite(best)) {
+                            for (uint64_t c = 0; c < p.topk; ++c) {
+                                if (scores[c] > -INFINITY) {
+                                    z += expf(scores[c] - best);
+                                }
+                            }
+                        }
+                        if (z > 0.0f && isfinite(z)) {
+                            const float inv_z = 1.0f / z;
+                            for (uint64_t c = 0; c < p.topk; ++c) {
+                                const float sc = scores[c];
+                                p.out_q[row * p.topk + c] =
+                                    (isfinite(sc) && sc > -INFINITY)
+                                        ? expf(sc - best) * inv_z
+                                        : 0.0f;
+                            }
+                        } else {
+                            for (uint64_t c = 0; c < p.topk; ++c) {
+                                p.out_q[row * p.topk + c] =
+                                    (c == chosen) ? 1.0f : 0.0f;
+                            }
                         }
                     }
                     p.out_proposals[row] = p.candidate_ids[row * p.topk + chosen];
