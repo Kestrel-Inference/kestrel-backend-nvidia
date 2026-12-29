@@ -1820,7 +1820,7 @@ bool ple_fast_embedded_eligible(uint32_t dtype,
                                 uint64_t conv_dilation,
                                 WeightDesc key_weight,
                                 WeightDesc value_weight) {
-    return tokens >= 2 && tokens <= 0x7FFFFFFFull && hc == 4 &&
+    return tokens >= 1 && tokens <= 0x7FFFFFFFull && hc == 4 &&
            hidden == 2048 && embed_dim == 2048 && ple_conv_kernel == 4 &&
            conv_dilation == 3 &&
            (dtype == KESTREL_DTYPE_F16 || dtype == KESTREL_DTYPE_BF16) &&

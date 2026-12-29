@@ -112,7 +112,8 @@ inline KestrelStatus dispatch_qsa_attention_int8(
     /* The tensor-core int8 decode kernel needs its per-span partial scratch
      * even when the legacy split planner keeps split_count at 1. */
     const bool decode_fast_shape =
-        num_seqs == 1 && nq == 16 && nkv == 2 && d == 256 &&
+        num_seqs >= 1 && num_seqs <= num_tokens && nq == 16 && nkv == 2 &&
+        d == 256 &&
         num_tokens >= 1 && num_tokens <= 16 && block_size > 0 &&
         max_blocks > 0 &&
         max_blocks <= std::numeric_limits<uint64_t>::max() / block_size &&

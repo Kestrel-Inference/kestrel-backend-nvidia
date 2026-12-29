@@ -32,9 +32,12 @@ struct QsaInt8DecodeParams {
     void* out;
     const int32_t* block_table;
     const uint32_t* seq_lens;
+    const uint32_t* query_lens;
     const int32_t* selected_indices;
     float* scratch;
     uint64_t num_tokens;
+    uint64_t num_seqs;
+    uint64_t max_blocks;
     uint64_t block_size;
     uint64_t selected_width;
     uint64_t n_chunks;
@@ -164,9 +167,22 @@ __device__ __forceinline__ uint32_t qsa_dec_load_q_pair(const T* ptr) {
     }
 }
 
+__device__ __forceinline__ uint64_t qsa_dec_seq_of_token(
+    const QsaInt8DecodeParams& p, uint64_t token) {
+    uint64_t cursor = 0;
+    for (uint64_t seq = 0; seq < p.num_seqs; ++seq) {
+        const uint64_t qlen = static_cast<uint64_t>(p.query_lens[seq]);
+        if (token < cursor + qlen) {
+            return seq;
+        }
+        cursor += qlen;
+    }
+    return p.num_seqs;
+}
+
 __device__ __forceinline__ uint32_t qsa_dec_resolve_row(
-    const QsaInt8DecodeParams& p, int32_t entry, uint64_t seq_len,
-    bool bs_pow2, unsigned bs_shift) {
+    const QsaInt8DecodeParams& p, const int32_t* block_row, int32_t entry,
+    uint64_t seq_len, bool bs_pow2, unsigned bs_shift) {
     if (entry < 0 || static_cast<uint64_t>(entry) >= seq_len) {
         return kQsaDecInvalidRow;
     }
@@ -176,7 +192,7 @@ __device__ __forceinline__ uint32_t qsa_dec_resolve_row(
     const uint64_t off = bs_pow2 ? (pos & (p.block_size - 1))
                                  : (pos % p.block_size);
     const uint64_t bid =
-        static_cast<uint64_t>(__ldg(p.block_table + block_pos));
+        static_cast<uint64_t>(__ldg(block_row + block_pos));
     const uint64_t r = bid * p.block_size + off;
     return r <= 0xFFFFFFFEull ? static_cast<uint32_t>(r)
                               : kQsaDecInvalidRow;
@@ -242,7 +258,11 @@ __global__ void __launch_bounds__(32 * NW) qsa_int8_decode_verify_kernel(
     const int n_here = min(kQsaDecVspan, width - e0);
     const int ntiles =
         min(kQsaDecVspan / VT, (n_here + VT - 1) / VT);
-    const uint64_t seq_len = static_cast<uint64_t>(p.seq_lens[0]);
+    const uint64_t row_seq = qsa_dec_seq_of_token(p, static_cast<uint64_t>(row_idx));
+    const uint64_t seq_len =
+        row_seq < p.num_seqs ? static_cast<uint64_t>(p.seq_lens[row_seq]) : 0u;
+    const int32_t* block_row =
+        p.block_table + row_seq * p.max_blocks;
     const uint64_t bs = p.block_size;
     const bool bs_pow2 = (bs & (bs - 1)) == 0;
     const unsigned bs_shift =
@@ -255,7 +275,8 @@ __global__ void __launch_bounds__(32 * NW) qsa_int8_decode_verify_kernel(
         uint32_t rr = kQsaDecInvalidRow;
         if (e0 + j < width) {
             const int32_t entry = __ldg(sel + e0 + j);
-            rr = qsa_dec_resolve_row(p, entry, seq_len, bs_pow2, bs_shift);
+            rr = qsa_dec_resolve_row(p, block_row, entry, seq_len, bs_pow2,
+                                     bs_shift);
         }
         sm.row[j] = rr;
     }
@@ -560,7 +581,10 @@ __device__ __forceinline__ void qsa_dec_scalar_fallback(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const uint64_t width = p.selected_width;
-    const uint64_t seq_len = static_cast<uint64_t>(p.seq_lens[0]);
+    const uint64_t fb_seq = qsa_dec_seq_of_token(p, token);
+    const uint64_t seq_len =
+        fb_seq < p.num_seqs ? static_cast<uint64_t>(p.seq_lens[fb_seq]) : 0u;
+    const int32_t* fb_block_row = p.block_table + fb_seq * p.max_blocks;
     const uint64_t bs = p.block_size;
     const bool bs_pow2 = (bs & (bs - 1)) == 0;
     const unsigned bs_shift =
@@ -588,7 +612,8 @@ __device__ __forceinline__ void qsa_dec_scalar_fallback(
     for (uint64_t j = warp; j < width; j += NWarps) {
         const int32_t entry = sel[j];
         const uint32_t r =
-            qsa_dec_resolve_row(p, entry, seq_len, bs_pow2, bs_shift);
+            qsa_dec_resolve_row(p, fb_block_row, entry, seq_len, bs_pow2,
+                                bs_shift);
         if (r == kQsaDecInvalidRow) {
             continue;
         }
@@ -689,7 +714,8 @@ __device__ __forceinline__ void qsa_dec_scalar_fallback(
         for (uint64_t j = warp; j < width; j += NWarps) {
             const int32_t entry = sel[j];
             const uint32_t r =
-                qsa_dec_resolve_row(p, entry, seq_len, bs_pow2, bs_shift);
+                qsa_dec_resolve_row(p, fb_block_row, entry, seq_len, bs_pow2,
+                                bs_shift);
             if (r == kQsaDecInvalidRow) {
                 continue;
             }
@@ -845,7 +871,8 @@ inline QsaInt8DecodeFastConfig qsa_int8_decode_config(
     const void* q, const void* k_cache, const void* v_cache, const void* out) {
     QsaInt8DecodeFastConfig cfg{};
     if ((dtype != KESTREL_DTYPE_F16 && dtype != KESTREL_DTYPE_BF16) ||
-        num_seqs != 1 || num_q_heads != 16 || num_kv_heads != 2 ||
+        num_seqs == 0 || num_seqs > num_tokens || num_q_heads != 16 ||
+        num_kv_heads != 2 ||
         head_dim != kQsaDecHd || block_size == 0 || num_tokens == 0 ||
         num_tokens > 16 || selected_width == 0 ||
         selected_width > 0x3FFFFFFFull || max_blocks == 0 ||
@@ -922,7 +949,8 @@ KestrelStatus qsa_int8_decode_launch_impl(QsaInt8DecodeParams p,
 inline KestrelStatus launch_qsa_int8_decode_fast(
     const void* q, const uint8_t* k_cache, const uint8_t* v_cache, void* out,
     const int32_t* block_table, const uint32_t* seq_lens,
-    const int32_t* selected_indices, uint32_t dtype, uint64_t num_tokens,
+    const uint32_t* query_lens, const int32_t* selected_indices,
+    uint32_t dtype, uint64_t num_tokens,
     uint64_t num_seqs, uint64_t max_blocks, uint64_t num_q_heads,
     uint64_t num_kv_heads, uint64_t head_dim, uint64_t block_size,
     uint64_t selected_width, float softmax_scale,
@@ -945,9 +973,12 @@ inline KestrelStatus launch_qsa_int8_decode_fast(
     p.out = out;
     p.block_table = block_table;
     p.seq_lens = seq_lens;
+    p.query_lens = query_lens;
     p.selected_indices = selected_indices;
     p.scratch = scratch;
     p.num_tokens = num_tokens;
+    p.num_seqs = num_seqs;
+    p.max_blocks = max_blocks;
     p.block_size = block_size;
     p.selected_width = selected_width;
     p.n_chunks = cfg.n_chunks;

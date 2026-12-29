@@ -192,8 +192,14 @@ KestrelStatus api_hyper_connection_pre(
         if (fast_dtype && fast_shape && fast_kinds &&
             (tokens == 1 || hc_ops_device_supports_mma())) {
             uint64_t fast_floats = 0;
-            if (tokens == 1) {
+            const bool w4 = down.kind == KESTREL_QUANT_BLOCK_SCALED;
+            if (tokens == 1 && !w4) {
                 fast_floats = 260ull;
+            } else if (tokens <= 16 && (w4 || tokens <= 8)) {
+                status = checked_mul_u64(tokens, 5392ull, &fast_floats);
+                if (status != KESTREL_OK) {
+                    return status;
+                }
             } else if (tokens <= 8) {
                 status = checked_mul_u64(tokens, 5392ull, &fast_floats);
                 if (status != KESTREL_OK) {

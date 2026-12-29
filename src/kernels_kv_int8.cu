@@ -2281,10 +2281,10 @@ KestrelStatus launch_qsa_attention_int8(
         KestrelStatus fast_status = launch_qsa_int8_decode_fast(
             q, static_cast<const uint8_t*>(k_cache),
             static_cast<const uint8_t*>(v_cache), out, block_table, seq_lens,
-            selected_indices, dtype, num_tokens, num_seqs, max_blocks,
-            num_q_heads, num_kv_heads, head_dim, block_size, selected_width,
-            softmax_scale, layout, split_workspace, split_workspace_floats,
-            stream);
+            query_lens, selected_indices, dtype, num_tokens, num_seqs,
+            max_blocks, num_q_heads, num_kv_heads, head_dim, block_size,
+            selected_width, softmax_scale, layout, split_workspace,
+            split_workspace_floats, stream);
         if (fast_status != KESTREL_ERR_UNSUPPORTED) {
             return fast_status;
         }

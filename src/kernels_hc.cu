@@ -3591,7 +3591,7 @@ __global__ void hc_pre_down_inject_direct_kernel(
     constexpr int kWarps = 8;
     constexpr int kSliceK = KTotal / (kWarps * kSplit);
     constexpr int kSteps = kSliceK / 32;
-    __shared__ float s_part[kWarps][kDimTile][8];
+    __shared__ float s_part[kWarps][kDimTile][16];
     const int tile = blockIdx.x / kSplit;
     const int split = blockIdx.x % kSplit;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -3617,8 +3617,10 @@ __global__ void hc_pre_down_inject_direct_kernel(
     const uint16_t* s1 = ok1 ? (wd1.scales + wr1 * (KTotal / 32)) : nullptr;
     const int k_base = (split * kWarps + warp) * kSliceK;
     const uint32_t bshift = (uint32_t)pair * 8u;
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    const bool b_valid = (uint64_t)group < tokens;
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+    const bool b_valid0 = (uint64_t)group < tokens;
+    const bool b_valid1 = (uint64_t)group + 8ull < tokens;
     if (row_base + 15ull < (uint64_t)kLowrank) {
         const uint8_t* qf0 =
             down_weight.qdata + (row_base + (uint64_t)group) * (KTotal / 2);
@@ -3656,32 +3658,50 @@ __global__ void hc_pre_down_inject_direct_kernel(
             uint32_t a1 = dec_byte_h2_direct(x1, ssc1);
             uint32_t a2 = dec_byte_h2_direct(y0, ssc0);
             uint32_t a3 = dec_byte_h2_direct(y1, ssc1);
-            uint32_t b0 = 0u, b1 = 0u;
-            if (b_valid) {
+            uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+            {
                 const uint64_t kb = (uint64_t)k_base +
                                     (uint64_t)step * 32ull +
                                     (uint64_t)(2 * pair);
-                const __half* bp = norm_half + (uint64_t)group * KTotal + kb;
-                b0 = *reinterpret_cast<const uint32_t*>(bp);
-                b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                if (b_valid0) {
+                    const __half* bp =
+                        norm_half + (uint64_t)group * KTotal + kb;
+                    b0 = *reinterpret_cast<const uint32_t*>(bp);
+                    b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
+                if (b_valid1) {
+                    const __half* bp =
+                        norm_half + (uint64_t)(group + 8) * KTotal + kb;
+                    b2 = *reinterpret_cast<const uint32_t*>(bp);
+                    b3 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
             }
-            hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
             a0 = dec_byte_h2_direct(z0, ssc0);
             a1 = dec_byte_h2_direct(z1, ssc1);
             a2 = dec_byte_h2_direct(w0, ssc0);
             a3 = dec_byte_h2_direct(w1, ssc1);
-            if (b_valid) {
+            b0 = 0u; b1 = 0u; b2 = 0u; b3 = 0u;
+            {
                 const uint64_t kb = (uint64_t)k_base +
                                     (uint64_t)step * 32ull + 16ull +
                                     (uint64_t)(2 * pair);
-                const __half* bp = norm_half + (uint64_t)group * KTotal + kb;
-                b0 = *reinterpret_cast<const uint32_t*>(bp);
-                b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
-            } else {
-                b0 = 0u;
-                b1 = 0u;
+                if (b_valid0) {
+                    const __half* bp =
+                        norm_half + (uint64_t)group * KTotal + kb;
+                    b0 = *reinterpret_cast<const uint32_t*>(bp);
+                    b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
+                if (b_valid1) {
+                    const __half* bp =
+                        norm_half + (uint64_t)(group + 8) * KTotal + kb;
+                    b2 = *reinterpret_cast<const uint32_t*>(bp);
+                    b3 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
             }
-            hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
             c0 = n0;
             c1 = n1;
         }
@@ -3707,41 +3727,63 @@ __global__ void hc_pre_down_inject_direct_kernel(
             uint32_t a1 = dec_byte_h2_direct(x1, sc1);
             uint32_t a2 = dec_byte_h2_direct(y0, sc0);
             uint32_t a3 = dec_byte_h2_direct(y1, sc1);
-            uint32_t b0 = 0u, b1 = 0u;
-            if (b_valid) {
+            uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+            {
                 const uint64_t kb = (uint64_t)k_base +
                                     (uint64_t)step * 32ull +
                                     (uint64_t)(2 * pair);
-                const __half* bp = norm_half + (uint64_t)group * KTotal + kb;
-                b0 = *reinterpret_cast<const uint32_t*>(bp);
-                b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                if (b_valid0) {
+                    const __half* bp =
+                        norm_half + (uint64_t)group * KTotal + kb;
+                    b0 = *reinterpret_cast<const uint32_t*>(bp);
+                    b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
+                if (b_valid1) {
+                    const __half* bp =
+                        norm_half + (uint64_t)(group + 8) * KTotal + kb;
+                    b2 = *reinterpret_cast<const uint32_t*>(bp);
+                    b3 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
             }
-            hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
             a0 = dec_byte_h2_direct(z0, sc0);
             a1 = dec_byte_h2_direct(z1, sc1);
             a2 = dec_byte_h2_direct(w0, sc0);
             a3 = dec_byte_h2_direct(w1, sc1);
-            if (b_valid) {
+            b0 = 0u; b1 = 0u; b2 = 0u; b3 = 0u;
+            {
                 const uint64_t kb = (uint64_t)k_base +
                                     (uint64_t)step * 32ull + 16ull +
                                     (uint64_t)(2 * pair);
-                const __half* bp = norm_half + (uint64_t)group * KTotal + kb;
-                b0 = *reinterpret_cast<const uint32_t*>(bp);
-                b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
-            } else {
-                b0 = 0u;
-                b1 = 0u;
+                if (b_valid0) {
+                    const __half* bp =
+                        norm_half + (uint64_t)group * KTotal + kb;
+                    b0 = *reinterpret_cast<const uint32_t*>(bp);
+                    b1 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
+                if (b_valid1) {
+                    const __half* bp =
+                        norm_half + (uint64_t)(group + 8) * KTotal + kb;
+                    b2 = *reinterpret_cast<const uint32_t*>(bp);
+                    b3 = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
             }
-            hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+            hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
         }
     }
-    s_part[warp][group][2 * pair] = acc[0];
-    s_part[warp][group][2 * pair + 1] = acc[1];
-    s_part[warp][group + 8][2 * pair] = acc[2];
-    s_part[warp][group + 8][2 * pair + 1] = acc[3];
+    s_part[warp][group][2 * pair] = acc0[0];
+    s_part[warp][group][2 * pair + 1] = acc0[1];
+    s_part[warp][group + 8][2 * pair] = acc0[2];
+    s_part[warp][group + 8][2 * pair + 1] = acc0[3];
+    s_part[warp][group][8 + 2 * pair] = acc1[0];
+    s_part[warp][group][8 + 2 * pair + 1] = acc1[1];
+    s_part[warp][group + 8][8 + 2 * pair] = acc1[2];
+    s_part[warp][group + 8][8 + 2 * pair + 1] = acc1[3];
     __syncthreads();
-    if (tid < 128) {
-        const int m = tid >> 3, tok = tid & 7;
+    if (tid < 256) {
+        const int m = tid >> 4, tok = tid & 15;
         const uint64_t grow_out = row_base + (uint64_t)m;
         if ((uint64_t)tok < tokens && grow_out < n_total) {
             float total = 0.f;
@@ -3799,12 +3841,13 @@ __global__ void hc_pre_up_mix_direct_kernel(
     T* __restrict__ mixed_out,
     uint64_t tokens) {
     constexpr int kHidden = 2048, kLowrank = 256, kDimTile = 16, kSteps = 8;
-    __shared__ __align__(16) __half s_low[8][264];
-    __shared__ float s_up[4][16][8];
+    __shared__ __align__(16) __half s_low[16][264];
+    __shared__ float s_up[4][16][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int group = lane >> 2, pair = lane & 3;
     const uint64_t d0 = (uint64_t)blockIdx.x * kDimTile;
-    const bool b_valid = (uint64_t)group < tokens;
+    const bool b_valid0 = (uint64_t)group < tokens;
+    const bool b_valid1 = (uint64_t)group + 8ull < tokens;
     for (int idx = tid; idx < static_cast<int>(tokens * 64ull); idx += 128) {
         const int tok = idx >> 6, c4 = idx & 63;
         const float4 v = *reinterpret_cast<const float4*>(
@@ -3823,7 +3866,8 @@ __global__ void hc_pre_up_mix_direct_kernel(
     float sc0[8], sc1[8];
     hc_unpack8_scales(*reinterpret_cast<const uint4*>(s0), sc0);
     hc_unpack8_scales(*reinterpret_cast<const uint4*>(s1), sc1);
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
     uint4 c0 = *reinterpret_cast<const uint4*>(q0);
     uint4 c1 = *reinterpret_cast<const uint4*>(q1);
     for (int step = 0; step < kSteps; ++step) {
@@ -3847,33 +3891,46 @@ __global__ void hc_pre_up_mix_direct_kernel(
         uint32_t a2 = dec_byte_h2_direct(y0, ssc0);
         uint32_t a3 = dec_byte_h2_direct(y1, ssc1);
         const int kb = step * 32 + 2 * pair;
-        uint32_t b0 = 0u, b1 = 0u;
-        if (b_valid) {
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+        if (b_valid0) {
             b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb]);
             b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 8]);
         }
-        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+        if (b_valid1) {
+            b2 = *reinterpret_cast<const uint32_t*>(&s_low[group + 8][kb]);
+            b3 = *reinterpret_cast<const uint32_t*>(&s_low[group + 8][kb + 8]);
+        }
+        hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+        hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
         a0 = dec_byte_h2_direct(z0, ssc0);
         a1 = dec_byte_h2_direct(z1, ssc1);
         a2 = dec_byte_h2_direct(w0, ssc0);
         a3 = dec_byte_h2_direct(w1, ssc1);
-        b0 = 0u;
-        b1 = 0u;
-        if (b_valid) {
+        b0 = 0u; b1 = 0u; b2 = 0u; b3 = 0u;
+        if (b_valid0) {
             b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 16]);
             b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 24]);
         }
-        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+        if (b_valid1) {
+            b2 = *reinterpret_cast<const uint32_t*>(&s_low[group + 8][kb + 16]);
+            b3 = *reinterpret_cast<const uint32_t*>(&s_low[group + 8][kb + 24]);
+        }
+        hc_mma_f16_m16n8k16(acc0, a0, a1, a2, a3, b0, b1);
+        hc_mma_f16_m16n8k16(acc1, a0, a1, a2, a3, b2, b3);
         c0 = n0;
         c1 = n1;
     }
-    s_up[warp][group][2 * pair] = acc[0];
-    s_up[warp][group][2 * pair + 1] = acc[1];
-    s_up[warp][group + 8][2 * pair] = acc[2];
-    s_up[warp][group + 8][2 * pair + 1] = acc[3];
+    s_up[warp][group][2 * pair] = acc0[0];
+    s_up[warp][group][2 * pair + 1] = acc0[1];
+    s_up[warp][group + 8][2 * pair] = acc0[2];
+    s_up[warp][group + 8][2 * pair + 1] = acc0[3];
+    s_up[warp][group][8 + 2 * pair] = acc1[0];
+    s_up[warp][group][8 + 2 * pair + 1] = acc1[1];
+    s_up[warp][group + 8][8 + 2 * pair] = acc1[2];
+    s_up[warp][group + 8][8 + 2 * pair + 1] = acc1[3];
     __syncthreads();
-    const int tok = tid >> 4, dim = tid & 15;
-    if ((uint64_t)tok < tokens) {
+    const int dim = tid & 15;
+    for (int tok = tid >> 4; tok < static_cast<int>(tokens); tok += 8) {
         const uint64_t gd = d0 + (uint64_t)dim;
         float mixed = 0.f;
 #pragma unroll
@@ -3886,130 +3943,6 @@ __global__ void hc_pre_up_mix_direct_kernel(
         }
         store_float(mixed_out + (uint64_t)tok * kHidden + gd,
                     mixed * 0.25f);
-    }
-}
-
-template <typename T>
-__global__ void hc_pre_up_mix_fused_kernel(
-    const float* __restrict__ part_low,
-    const float* __restrict__ part_inj,
-    WeightDesc up_weight,
-    const __half* __restrict__ norm_half,
-    T* __restrict__ mixed_out,
-    T* __restrict__ inject_out,
-    int has_inject,
-    uint64_t tokens) {
-    constexpr int kHidden = 2048, kLowrank = 256, kDimTile = 16, kSteps = 8;
-    constexpr int kSplit = 4;
-    __shared__ __align__(16) __half s_low[8][264];
-    __shared__ float s_up[4][16][8];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int group = lane >> 2, pair = lane & 3;
-    const uint64_t d0 = (uint64_t)blockIdx.x * kDimTile;
-    if (blockIdx.x == 0 && has_inject != 0 && inject_out != nullptr &&
-        tid < static_cast<int>(tokens * 4ull)) {
-        const int tok = tid >> 2, stream = tid & 3;
-        float total = 0.f;
-#pragma unroll
-        for (int s = 0; s < kSplit; ++s) {
-            total += part_inj[((uint64_t)s * tokens + (uint64_t)tok) * 4ull +
-                              (uint64_t)stream];
-        }
-        store_float(inject_out + (uint64_t)tok * 4ull + (uint64_t)stream,
-                    2.0f * hc_fast_sigmoid((float)((double)total / 4.0)));
-    }
-    for (int idx = tid; idx < static_cast<int>(tokens * 64ull); idx += 128) {
-        const int tok = idx >> 6, c4 = idx & 63;
-        float vals[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint64_t c = (uint64_t)c4 * 4ull + (uint64_t)j;
-            float total = 0.f;
-#pragma unroll
-            for (int s = 0; s < kSplit; ++s) {
-                total +=
-                    part_low[((uint64_t)s * tokens + (uint64_t)tok) * 256ull +
-                             c];
-            }
-            vals[j] = hc_fast_silu((float)((double)total / 4.0));
-        }
-        *reinterpret_cast<uint2*>(&s_low[tok][c4 * 4]) =
-            make_uint2(hc_pack_f16x2(vals[0], vals[1]),
-                       hc_pack_f16x2(vals[2], vals[3]));
-    }
-    __syncthreads();
-    const bool b_valid = (uint64_t)group < tokens;
-    const uint64_t wrow0 = (uint64_t)warp * kHidden + d0 + (uint64_t)group;
-    const uint64_t wrow1 = wrow0 + 8;
-    const uint8_t* q0 = up_weight.qdata + wrow0 * (kLowrank / 2);
-    const uint8_t* q1 = up_weight.qdata + wrow1 * (kLowrank / 2);
-    const uint16_t* s0 = up_weight.scales + wrow0 * 8ull;
-    const uint16_t* s1 = up_weight.scales + wrow1 * 8ull;
-    const uint32_t bshift = (uint32_t)pair * 8u;
-    float sc0[8], sc1[8];
-    hc_unpack8_scales(*reinterpret_cast<const uint4*>(s0), sc0);
-    hc_unpack8_scales(*reinterpret_cast<const uint4*>(s1), sc1);
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    uint4 c0 = *reinterpret_cast<const uint4*>(q0);
-    uint4 c1 = *reinterpret_cast<const uint4*>(q1);
-    for (int step = 0; step < kSteps; ++step) {
-        uint4 n0 = make_uint4(0, 0, 0, 0), n1 = make_uint4(0, 0, 0, 0);
-        if (step + 1 < kSteps) {
-            const uint64_t boffn = (uint64_t)(step + 1) * 16ull;
-            n0 = *reinterpret_cast<const uint4*>(q0 + boffn);
-            n1 = *reinterpret_cast<const uint4*>(q1 + boffn);
-        }
-        const float ssc0 = sc0[step], ssc1 = sc1[step];
-        const uint32_t x0 = (c0.x >> bshift) & 0xFFu;
-        const uint32_t y0 = (c0.y >> bshift) & 0xFFu;
-        const uint32_t z0 = (c0.z >> bshift) & 0xFFu;
-        const uint32_t w0 = (c0.w >> bshift) & 0xFFu;
-        const uint32_t x1 = (c1.x >> bshift) & 0xFFu;
-        const uint32_t y1 = (c1.y >> bshift) & 0xFFu;
-        const uint32_t z1 = (c1.z >> bshift) & 0xFFu;
-        const uint32_t w1 = (c1.w >> bshift) & 0xFFu;
-        uint32_t a0 = dec_byte_h2_direct(x0, ssc0);
-        uint32_t a1 = dec_byte_h2_direct(x1, ssc1);
-        uint32_t a2 = dec_byte_h2_direct(y0, ssc0);
-        uint32_t a3 = dec_byte_h2_direct(y1, ssc1);
-        const int kb = step * 32 + 2 * pair;
-        uint32_t b0 = 0u, b1 = 0u;
-        if (b_valid) {
-            b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb]);
-            b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 8]);
-        }
-        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
-        a0 = dec_byte_h2_direct(z0, ssc0);
-        a1 = dec_byte_h2_direct(z1, ssc1);
-        a2 = dec_byte_h2_direct(w0, ssc0);
-        a3 = dec_byte_h2_direct(w1, ssc1);
-        b0 = 0u;
-        b1 = 0u;
-        if (b_valid) {
-            b0 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 16]);
-            b1 = *reinterpret_cast<const uint32_t*>(&s_low[group][kb + 24]);
-        }
-        hc_mma_f16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
-        c0 = n0;
-        c1 = n1;
-    }
-    s_up[warp][group][2 * pair] = acc[0];
-    s_up[warp][group][2 * pair + 1] = acc[1];
-    s_up[warp][group + 8][2 * pair] = acc[2];
-    s_up[warp][group + 8][2 * pair + 1] = acc[3];
-    __syncthreads();
-    const int tok = tid >> 4, dim = tid & 15;
-    if ((uint64_t)tok < tokens) {
-        const uint64_t gd = d0 + (uint64_t)dim;
-        float mixed = 0.f;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const float gate = hc_fast_sigmoid(s_up[s][dim][tok]);
-            const float hn = __half2float(
-                norm_half[(uint64_t)tok * 8192ull + (uint64_t)s * kHidden + gd]);
-            mixed = fmaf(gate, hn, mixed);
-        }
-        store_float(mixed_out + (uint64_t)tok * kHidden + gd, mixed * 0.25f);
     }
 }
 
@@ -4058,13 +3991,6 @@ KestrelStatus launch_hc_pre_small_fast_typed(
             status = check_kernel_launch();
             if (status != KESTREL_OK) {
                 return status;
-            }
-            if (tokens <= 4) {
-                hc_pre_up_mix_fused_kernel<T>
-                    <<<128, 128, 0, stream>>>(
-                        part_low, part_inj, up_weight, norm_half, mixed_out,
-                        inject_out, has_inject, tokens);
-                return check_kernel_launch();
             }
             hc_pre_reduce_low_inject_kernel<T, static_cast<int>(kSplit)>
                 <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
@@ -4232,7 +4158,8 @@ KestrelStatus launch_hc_pre(const void* input,
     const bool hc_decode_ok =
         (dtype == KESTREL_DTYPE_F16 || dtype == KESTREL_DTYPE_BF16) &&
         tokens == 1 && hc == 4 && hidden == 2048 && lowrank == 256 &&
-        workspace_floats >= 4ull + 256ull && hc_kinds_ok;
+        workspace_floats >= 4ull + 256ull && hc_kinds_ok &&
+        down_weight.kind != KESTREL_QUANT_BLOCK_SCALED;
     if (hc_decode_ok) {
         const bool w4 = down_weight.kind == KESTREL_QUANT_BLOCK_SCALED;
         if (dtype == KESTREL_DTYPE_F16) {
@@ -4267,11 +4194,14 @@ KestrelStatus launch_hc_pre(const void* input,
             static_cast<__nv_bfloat16*>(mixed_out),
             static_cast<__nv_bfloat16*>(inject_out), eps, workspace, stream);
     }
+    const bool hc_small_fast_w4 =
+        down_weight.kind == KESTREL_QUANT_BLOCK_SCALED;
     const bool hc_small_fast_ok =
         (dtype == KESTREL_DTYPE_F16 || dtype == KESTREL_DTYPE_BF16) &&
-        tokens >= 2 && tokens <= 8 && hc == 4 && hidden == 2048 &&
+        tokens >= 1 && hc == 4 && hidden == 2048 &&
         lowrank == 256 && hc_kinds_ok && hc_device_supports_mma() &&
-        static_cast<uint64_t>(workspace_floats) >= tokens * 4352ull;
+        static_cast<uint64_t>(workspace_floats) >= tokens * 5392ull &&
+        (hc_small_fast_w4 ? tokens <= 16 : (tokens >= 2 && tokens <= 8));
     if (hc_small_fast_ok) {
         const bool w4 = down_weight.kind == KESTREL_QUANT_BLOCK_SCALED;
         if (dtype == KESTREL_DTYPE_F16) {
