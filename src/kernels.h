@@ -768,6 +768,31 @@ KestrelStatus launch_moe_route(const void* hidden,
                               uint64_t hidden_size,
                               int norm_topk,
                               cudaStream_t stream);
+/* Device-side MoE routing ring ("qwen4.moe.ring"): publish the selection into
+ * one mapped flight lane, wait on that lane's answer word with a host-pulse
+ * liveness check, and answer a step from the device. The launch step is read
+ * from the lane's SLOT_LAUNCH word by each kernel. */
+KestrelStatus launch_moe_ring_publish(
+    const uint32_t* selected_idx,
+    const float* selected_prob,
+    int32_t* ids,
+    float* prob,
+    const unsigned long long* launch,
+    unsigned long long* request,
+    uint32_t* violated,
+    uint32_t entries,
+    cudaStream_t stream);
+KestrelStatus launch_moe_ring_wait(const unsigned long long* launch,
+                                   const unsigned long long* request,
+                                   const unsigned long long* answer,
+                                   const uint32_t* pulse,
+                                   unsigned long long* expired,
+                                   uint32_t* violated,
+                                   cudaStream_t stream);
+KestrelStatus launch_moe_ring_raise(unsigned long long* answer,
+                                    const unsigned long long* launch,
+                                    uint32_t failed,
+                                    cudaStream_t stream);
 KestrelStatus launch_moe_forward_cached(
     const void* hidden,
     void* out,

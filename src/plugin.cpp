@@ -7,6 +7,7 @@
 #include "kestrel_glimmer_ext_v1.h"
 #include "kestrel_mistral5_ext_v1.h"
 #include "kestrel_qwen4_moe_ext_v1.h"
+#include "kestrel_qwen4_moe_ring_ext_v1.h"
 #include "kestrel_vision_ext_v1.h"
 #include "types.h"
 
@@ -58,6 +59,9 @@ static_assert(sizeof(KestrelQwen4OpsExtensionV1) ==
 static_assert(sizeof(KestrelQwen4MoeExtensionV1) ==
                   KESTREL_QWEN4_MOE_EXT_V1_SIZE,
               "KestrelQwen4MoeExtensionV1 layout mismatch");
+static_assert(sizeof(KestrelQwen4MoeRingExtensionV1) ==
+                  KESTREL_QWEN4_MOE_RING_EXT_V1_SIZE,
+              "KestrelQwen4MoeRingExtensionV1 layout mismatch");
 static_assert(sizeof(KestrelQwen4QsaExtensionV1) ==
                   KESTREL_QWEN4_QSA_EXT_V1_SIZE,
               "KestrelQwen4QsaExtensionV1 layout mismatch");
@@ -241,6 +245,16 @@ const KestrelQwen4MoeExtensionV1 kQwen4MoeExtension = {
     &api_moe_forward_cached_resume,
 };
 
+const KestrelQwen4MoeRingExtensionV1 kQwen4MoeRingExtension = {
+    static_cast<uint32_t>(sizeof(KestrelQwen4MoeRingExtensionV1)),
+    KESTREL_QWEN4_MOE_RING_EXT_VERSION,
+    &api_moe_route_publish,
+    &api_moe_ring_wait,
+    &api_moe_ring_raise,
+    &api_moe_ring_support,
+    &api_moe_ring_poke,
+};
+
 const KestrelQwen4QsaExtensionV1 kQwen4QsaExtension = {
     static_cast<uint32_t>(sizeof(KestrelQwen4QsaExtensionV1)),
     KESTREL_QWEN4_QSA_EXT_VERSION,
@@ -394,6 +408,12 @@ KestrelStatus api_query_extension(KestrelPlugin* plugin,
             info.vtable = &kQwen4MoeExtension;
             info.vtable_size =
                 static_cast<uint32_t>(sizeof(kQwen4MoeExtension));
+        } else if (std::strcmp(name, KESTREL_QWEN4_MOE_RING_EXT_NAME) == 0 &&
+                   want_version == KESTREL_QWEN4_MOE_RING_EXT_VERSION) {
+            info.version = KESTREL_QWEN4_MOE_RING_EXT_VERSION;
+            info.vtable = &kQwen4MoeRingExtension;
+            info.vtable_size =
+                static_cast<uint32_t>(sizeof(kQwen4MoeRingExtension));
         } else if (std::strcmp(name, KESTREL_QWEN4_QSA_EXT_NAME) == 0 &&
                    want_version == KESTREL_QWEN4_QSA_EXT_VERSION) {
             info.version = KESTREL_QWEN4_QSA_EXT_VERSION;

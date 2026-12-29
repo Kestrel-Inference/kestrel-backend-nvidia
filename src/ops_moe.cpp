@@ -1395,6 +1395,137 @@ KestrelStatus api_expert_pool_upload_batch(
     });
 }
 
+struct MoeRouteSpec {
+    KestrelTensorView hidden;
+    KestrelTensorView selected_idx;
+    KestrelTensorView selected_prob;
+    KestrelPreparedWeight* router_weight = nullptr;
+    uint32_t num_experts = 0;
+    uint32_t top_k = 0;
+    uint32_t hidden_size = 0;
+};
+
+struct MoeRouteInputs {
+    ViewRef hidden;
+    ViewRef selected_idx;
+    ViewRef selected_prob;
+    WeightRef router;
+    uint64_t tokens = 0;
+    uint64_t hidden_size = 0;
+    uint64_t top_k = 0;
+    uint64_t num_experts = 0;
+};
+
+KestrelStatus validate_moe_route(const KestrelContext* context,
+                                 const MoeRouteSpec& spec,
+                                 MoeRouteInputs* out) {
+    KestrelStatus status = parse_required_view(context, spec.hidden,
+                                               &out->hidden);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    status = parse_required_view(context, spec.selected_idx,
+                                 &out->selected_idx);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    status = parse_required_view(context, spec.selected_prob,
+                                 &out->selected_prob);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    status = require_float_dtype(out->hidden);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    status = require_dtype(out->selected_idx, KESTREL_DTYPE_UINT32);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    status = require_dtype(out->selected_prob, KESTREL_DTYPE_F32);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    if (out->hidden.rank != 2) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    out->tokens = out->hidden.shape[0];
+    out->hidden_size = spec.hidden_size;
+    out->top_k = spec.top_k;
+    out->num_experts = spec.num_experts;
+    if (expect_shape(out->hidden, {out->tokens, out->hidden_size}) !=
+            KESTREL_OK ||
+        expect_shape(out->selected_idx, {out->tokens, out->top_k}) !=
+            KESTREL_OK ||
+        expect_shape(out->selected_prob, {out->tokens, out->top_k}) !=
+            KESTREL_OK) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    if (overlaps(out->hidden, out->selected_idx) ||
+        overlaps(out->hidden, out->selected_prob) ||
+        overlaps(out->selected_idx, out->selected_prob)) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    status = parse_weight_ref(context, spec.router_weight, &out->router);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    if (expect_weight_shape(out->router, out->num_experts,
+                            out->hidden_size) != KESTREL_OK) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    if (out->tokens > static_cast<uint64_t>(UINT32_MAX) ||
+        out->num_experts > static_cast<uint64_t>(UINT32_MAX) ||
+        out->top_k > static_cast<uint64_t>(UINT32_MAX)) {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    return KESTREL_OK;
+}
+
+KestrelStatus route_workspace_size(const MoeRouteInputs& inputs,
+                                   size_t* out_bytes) {
+    uint64_t probs_cells = 0;
+    KestrelStatus status = checked_mul_u64(
+        inputs.tokens, inputs.num_experts, &probs_cells);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    uint64_t probs_bytes = 0;
+    status = checked_mul_u64(probs_cells, sizeof(float), &probs_bytes);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    if (probs_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return KESTREL_ERR_OUT_OF_MEMORY;
+    }
+    *out_bytes = static_cast<size_t>(probs_bytes);
+    return KESTREL_OK;
+}
+
+KestrelStatus launch_selected_route(const MoeRouteInputs& inputs,
+                                    KestrelStream* stream,
+                                    int norm_topk) {
+    size_t probs_bytes = 0;
+    KestrelStatus status = route_workspace_size(inputs, &probs_bytes);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    const WeightDesc router_desc = weight_desc_from_ref(inputs.router);
+    std::unique_lock<std::mutex> lock(stream->mutex);
+    void* workspace = nullptr;
+    status = ensure_workspace_locked(stream, probs_bytes, &workspace);
+    if (status != KESTREL_OK) {
+        return status;
+    }
+    return launch_moe_route(
+        inputs.hidden.data, router_desc,
+        reinterpret_cast<uint32_t*>(inputs.selected_idx.data),
+        reinterpret_cast<float*>(inputs.selected_prob.data),
+        static_cast<float*>(workspace), inputs.hidden.dtype, inputs.tokens,
+        inputs.num_experts, inputs.top_k, inputs.hidden_size, norm_topk,
+        stream->cuda_stream);
+}
+
 KestrelStatus api_moe_route(KestrelContext* context,
                            KestrelStream* stream,
                            const KestrelMoeRouteArgs* args) {
@@ -1409,7 +1540,8 @@ KestrelStatus api_moe_route(KestrelContext* context,
         if (args->struct_size < sizeof(KestrelMoeRouteArgs)) {
             return KESTREL_ERR_INVALID_ARG;
         }
-        if ((args->flags & ~KESTREL_MOE_FLAG_NORM_TOPK_PROB) != 0) {
+        if ((args->flags & ~KESTREL_MOE_FLAG_NORM_TOPK_PROB) != 0 ||
+            args->reserved0 != 0) {
             return KESTREL_ERR_INVALID_ARG;
         }
         if (args->num_experts == 0 || args->top_k == 0 ||
@@ -1418,92 +1550,20 @@ KestrelStatus api_moe_route(KestrelContext* context,
         }
         const bool norm_topk =
             (args->flags & KESTREL_MOE_FLAG_NORM_TOPK_PROB) != 0;
-        ViewRef hidden;
-        ViewRef selected_idx;
-        ViewRef selected_prob;
-        status = parse_required_view(context, args->hidden, &hidden);
+        MoeRouteInputs inputs;
+        status = validate_moe_route(
+            context,
+            MoeRouteSpec{args->hidden, args->selected_idx, args->selected_prob,
+                         args->router_weight, args->num_experts, args->top_k,
+                         args->hidden_size},
+            &inputs);
         if (status != KESTREL_OK) {
             return status;
         }
-        status = parse_required_view(context, args->selected_idx,
-                                     &selected_idx);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        status = parse_required_view(context, args->selected_prob,
-                                     &selected_prob);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        status = require_float_dtype(hidden);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        status = require_dtype(selected_idx, KESTREL_DTYPE_UINT32);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        status = require_dtype(selected_prob, KESTREL_DTYPE_F32);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        if (hidden.rank != 2) {
-            return KESTREL_ERR_INVALID_ARG;
-        }
-        const uint64_t tokens = hidden.shape[0];
-        const uint64_t hidden_size = args->hidden_size;
-        const uint64_t top_k = args->top_k;
-        if (expect_shape(hidden, {tokens, hidden_size}) != KESTREL_OK ||
-            expect_shape(selected_idx, {tokens, top_k}) != KESTREL_OK ||
-            expect_shape(selected_prob, {tokens, top_k}) != KESTREL_OK) {
-            return KESTREL_ERR_INVALID_ARG;
-        }
-        if (overlaps(hidden, selected_idx) ||
-            overlaps(hidden, selected_prob) ||
-            overlaps(selected_idx, selected_prob)) {
-            return KESTREL_ERR_INVALID_ARG;
-        }
-        WeightRef router;
-        status = parse_weight_ref(context, args->router_weight, &router);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        if (expect_weight_shape(router, args->num_experts, hidden_size) !=
-            KESTREL_OK) {
-            return KESTREL_ERR_INVALID_ARG;
-        }
-        if (tokens == 0) {
+        if (inputs.tokens == 0) {
             return KESTREL_OK;
         }
-        uint64_t probs_cells = 0;
-        status = checked_mul_u64(tokens, args->num_experts, &probs_cells);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        uint64_t probs_bytes_u64 = 0;
-        status = checked_mul_u64(probs_cells, sizeof(float), &probs_bytes_u64);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        if (probs_bytes_u64 >
-            static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-            return KESTREL_ERR_OUT_OF_MEMORY;
-        }
-        const size_t probs_bytes = static_cast<size_t>(probs_bytes_u64);
-        const WeightDesc router_desc = weight_desc_from_ref(router);
-        std::unique_lock<std::mutex> lock(stream->mutex);
-        void* workspace = nullptr;
-        status = ensure_workspace_locked(stream, probs_bytes, &workspace);
-        if (status != KESTREL_OK) {
-            return status;
-        }
-        return launch_moe_route(
-            hidden.data, router_desc,
-            reinterpret_cast<uint32_t*>(selected_idx.data),
-            reinterpret_cast<float*>(selected_prob.data),
-            static_cast<float*>(workspace), hidden.dtype, tokens,
-            args->num_experts, top_k, hidden_size, norm_topk ? 1 : 0,
-            stream->cuda_stream);
+        return launch_selected_route(inputs, stream, norm_topk ? 1 : 0);
     });
 }
 
@@ -2190,6 +2250,182 @@ KestrelStatus api_moe_forward_cached_resume(
             reinterpret_cast<float*>(base + acc_offset),
             reinterpret_cast<const uint8_t*>(base + mask_offset),
             stream->cuda_stream);
+    });
+}
+
+/* --------------------------------------------------------------------------
+ * Device-side MoE routing ring ("qwen4.moe.ring"): a FLIGHT lane table in
+ * mapped host memory. A lane holds monotonic SLOT_REQUEST / SLOT_ANSWER u64
+ * steps, a host heartbeat, a violation word and an expiry word.
+ * ------------------------------------------------------------------------ */
+
+KestrelStatus api_moe_route_publish(KestrelContext* context,
+                                    KestrelStream* stream,
+                                    const KestrelMoeRoutePublishArgs* args) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context_stream(context, stream);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (args == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->struct_size < sizeof(KestrelMoeRoutePublishArgs)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if ((args->flags & ~KESTREL_MOE_RING_FLAG_NORM_TOPK_PROB) != 0 ||
+            args->reserved0 != 0 || args->reserved1 != 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->num_experts == 0 || args->top_k == 0 ||
+            args->top_k > args->num_experts || args->hidden_size == 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->ring_ids == 0 || args->ring_prob == 0 ||
+            args->ring_launch == 0 || args->ring_request == 0 ||
+            args->ring_violated == 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        const bool norm_topk =
+            (args->flags & KESTREL_MOE_RING_FLAG_NORM_TOPK_PROB) != 0;
+        MoeRouteInputs inputs;
+        status = validate_moe_route(
+            context,
+            MoeRouteSpec{args->hidden, args->selected_idx, args->selected_prob,
+                         args->router_weight, args->num_experts, args->top_k,
+                         args->hidden_size},
+            &inputs);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (inputs.tokens == 0) {
+            return KESTREL_OK;
+        }
+        uint64_t entries = 0;
+        status = checked_mul_u64(inputs.tokens, inputs.top_k, &entries);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (entries > static_cast<uint64_t>(args->entries) ||
+            entries > static_cast<uint64_t>(UINT32_MAX)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        status = launch_selected_route(inputs, stream, norm_topk ? 1 : 0);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        return launch_moe_ring_publish(
+            reinterpret_cast<const uint32_t*>(inputs.selected_idx.data),
+            reinterpret_cast<const float*>(inputs.selected_prob.data),
+            reinterpret_cast<int32_t*>(args->ring_ids),
+            reinterpret_cast<float*>(args->ring_prob),
+            reinterpret_cast<const unsigned long long*>(args->ring_launch),
+            reinterpret_cast<unsigned long long*>(args->ring_request),
+            reinterpret_cast<uint32_t*>(args->ring_violated),
+            static_cast<uint32_t>(entries),
+            stream->cuda_stream);
+    });
+}
+
+KestrelStatus api_moe_ring_wait(KestrelContext* context,
+                                KestrelStream* stream,
+                                const KestrelMoeRingWaitArgs* args) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context_stream(context, stream);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (args == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->struct_size < sizeof(KestrelMoeRingWaitArgs)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->flags != 0 || args->reserved0 != 0 ||
+            args->reserved1 != 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->launch == 0 || args->request == 0 || args->answer == 0 ||
+            args->pulse == 0 || args->expired == 0 || args->violated == 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        return launch_moe_ring_wait(
+            reinterpret_cast<const unsigned long long*>(args->launch),
+            reinterpret_cast<const unsigned long long*>(args->request),
+            reinterpret_cast<const unsigned long long*>(args->answer),
+            reinterpret_cast<const uint32_t*>(args->pulse),
+            reinterpret_cast<unsigned long long*>(args->expired),
+            reinterpret_cast<uint32_t*>(args->violated),
+            stream->cuda_stream);
+    });
+}
+
+KestrelStatus api_moe_ring_raise(KestrelContext* context,
+                                 KestrelStream* stream,
+                                 const KestrelMoeRingRaiseArgs* args) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context_stream(context, stream);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (args == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->struct_size < sizeof(KestrelMoeRingRaiseArgs)) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        if (args->flags != 0 || args->reserved0 != 0 || args->answer == 0 ||
+            args->launch == 0) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        return launch_moe_ring_raise(
+            reinterpret_cast<unsigned long long*>(args->answer),
+            reinterpret_cast<const unsigned long long*>(args->launch),
+            args->failed, stream->cuda_stream);
+    });
+}
+
+KestrelStatus api_moe_ring_poke(KestrelContext* context,
+                                KestrelStream* stream) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context_stream(context, stream);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        // Entering the driver is what makes earlier device writes into mapped
+        // host memory visible to the host; the query is never waited on.
+        cudaError_t error = cudaStreamQuery(stream->cuda_stream);
+        if (error != cudaSuccess && error != cudaErrorNotReady) {
+            return cuda_to_status(error);
+        }
+        (void)cudaGetLastError();
+        return KESTREL_OK;
+    });
+}
+
+KestrelStatus api_moe_ring_support(KestrelContext* context,
+                                   uint32_t* out_flags) {
+    return guarded([&]() -> KestrelStatus {
+        KestrelStatus status = validate_context(context);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        if (out_flags == nullptr) {
+            return KESTREL_ERR_INVALID_ARG;
+        }
+        status = activate_context(context);
+        if (status != KESTREL_OK) {
+            return status;
+        }
+        int uva = 0;
+        cudaError_t error = cudaDeviceGetAttribute(
+            &uva, cudaDevAttrUnifiedAddressing, context->device_index);
+        if (error != cudaSuccess) {
+            (void)cudaGetLastError();
+            return cuda_to_status(error);
+        }
+        *out_flags = uva != 0 ? KESTREL_QWEN4_RING_SUPPORT_MAPPED : 0u;
+        return KESTREL_OK;
     });
 }
 

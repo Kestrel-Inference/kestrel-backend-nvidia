@@ -6,6 +6,7 @@
 #include "kestrel_glimmer_ext_v1.h"
 #include "kestrel_mistral5_ext_v1.h"
 #include "kestrel_qwen4_ext_v1.h"
+#include "kestrel_qwen4_moe_ring_ext_v1.h"
 #include "kestrel_vision_ext_v1.h"
 #include "types.h"
 
@@ -215,6 +216,19 @@ KestrelStatus api_moe_forward_cached(
     KestrelContext* context,
     KestrelStream* stream,
     const KestrelMoeForwardCachedArgs* args);
+KestrelStatus api_moe_route_publish(KestrelContext* context,
+                                    KestrelStream* stream,
+                                    const KestrelMoeRoutePublishArgs* args);
+KestrelStatus api_moe_ring_wait(KestrelContext* context,
+                                KestrelStream* stream,
+                                const KestrelMoeRingWaitArgs* args);
+KestrelStatus api_moe_ring_raise(KestrelContext* context,
+                                 KestrelStream* stream,
+                                 const KestrelMoeRingRaiseArgs* args);
+KestrelStatus api_moe_ring_support(KestrelContext* context,
+                                   uint32_t* out_flags);
+KestrelStatus api_moe_ring_poke(KestrelContext* context,
+                                KestrelStream* stream);
 KestrelStatus api_moe_forward_cached_resume(
     KestrelContext* context,
     KestrelStream* stream,

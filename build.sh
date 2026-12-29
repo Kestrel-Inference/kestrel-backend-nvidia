@@ -126,6 +126,7 @@ SOURCES=(
   src/kernels_sample.cu
   src/kernels_hc.cu
   src/kernels_moe.cu
+  src/kernels_moe_ring.cu
   src/kernels_gdn.cu
   src/kernels_gdn_fast.cu
   src/kernels_ple.cu
